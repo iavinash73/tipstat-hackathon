@@ -1,0 +1,29 @@
+# Used only by `docker build -f Dockerfile.ui` (BuildKit picks <Dockerfile name>.dockerignore).
+# An EXCLUDE list on purpose: new backend modules at the repo root are copied without touching this file.
+.git
+.gitignore
+.env
+.env.*
+.venv
+venv
+.cursor
+.claude
+.DS_Store
+**/__pycache__
+**/*.pyc
+runs
+state
+ui/.state
+*.db
+*.db-wal
+*.db-shm
+tests
+tools
+scripts
+prompt_history
+hawk-eye-collector*
+# sample data: only the public development persona
+data/*
+!data/dev
+data/dev/*
+!data/dev/persona_a

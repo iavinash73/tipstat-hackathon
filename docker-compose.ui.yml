@@ -1,0 +1,25 @@
+# Memory Inspector (demo page). Separate from the submission's docker-compose.yml, which is untouched.
+#   docker compose -f docker-compose.ui.yml up --build        -> http://localhost:8080
+# Compose reads OPENAI_BASE_URL / OPENAI_API_KEY / MODEL from your shell or from .env in this folder and passes
+# them to the container at run time; the key is never copied into the image.
+services:
+  memory-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    ports: ["${UI_PORT:-8080}:8080"]
+    environment:
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://openrouter.ai/api/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - MODEL=${MODEL:-deepseek/deepseek-v4.1-flash}
+      - WORLD_URL=${WORLD_URL:-}        # empty = run the kit's mock world inside the container
+    volumes:
+      - memory-ui-state:/data           # the demo's SQLite file and traces
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+volumes:
+  memory-ui-state:

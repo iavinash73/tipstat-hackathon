@@ -1,0 +1,17 @@
+# Memory Inspector (demo page). NOT the submission image: Dockerfile and docker-compose.yml are untouched.
+#   docker build -f Dockerfile.ui -t memory-ui .
+#   docker run --rm -p 8080:8080 -e OPENAI_BASE_URL -e OPENAI_API_KEY -e MODEL -v memory-ui-state:/data memory-ui
+# One container runs ui/launch.py: the real server.py, the page (ui/ui_proxy.py) and the kit's mock world.
+# What is copied is decided by Dockerfile.ui.dockerignore (an exclude list: no .env, no runs/state, no tests).
+FROM python:3.12-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 UI_HOST=0.0.0.0 UI_PORT=8080 UI_STATE_DIR=/data
+COPY . .
+# The backend is standard library only today; if requirements.txt ever lists packages they are installed here.
+RUN if grep -vqE '^[[:space:]]*(#|$)' requirements.txt 2>/dev/null; then pip install --no-cache-dir -r requirements.txt; fi \
+    && mkdir -p /data
+VOLUME /data
+EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"
+CMD ["python", "ui/launch.py"]

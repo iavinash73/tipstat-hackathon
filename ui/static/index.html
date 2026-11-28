@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>What I remember</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Two voices, two typefaces: people speak in sans, the memory writes in serif.
+     One accent, a highlighter mark, used only where something just changed. */
+  :root { --paper:#f2f4f7; --sheet:#fff; --ink:#17233b; --quiet:#5c6780; --rule:#d3d9e3; --said:#e3e8f1; --mark:#ffe14d; --bad:#a3271f;
+          --sans:"Avenir Next","Segoe UI","Helvetica Neue",Arial,sans-serif;
+          --serif:"Iowan Old Style",Charter,"Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { font:16px/1.5 var(--sans); color:var(--ink); background:var(--paper); display:grid; grid-template-columns:minmax(340px,5fr) 7fr; }
+  :focus-visible { outline:2px solid var(--ink); outline-offset:2px; border-radius:2px; }
+  button { font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer; }
+
+  /* conversation */
+  #talk { background:var(--sheet); border-right:1px solid var(--rule); display:flex; flex-direction:column; height:100vh; min-height:0; }
+  #log { flex:1; overflow-y:auto; padding:40px 36px 12px; display:flex; flex-direction:column; }
+  #log > :first-child { margin-top:auto; }
+  .said { align-self:flex-end; max-width:86%; background:var(--said); padding:9px 14px; border-radius:14px 14px 3px 14px; margin-top:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .said.gone { background:none; border:1px dashed var(--rule); color:var(--quiet); }
+  .note { align-self:flex-end; max-width:24em; text-align:right; font:italic 17px/1.4 var(--serif); color:var(--ink); margin-top:7px; overflow-wrap:anywhere; }
+  .note.quiet { color:var(--quiet); } .note.bad, .reply.bad, .reply .bad { color:var(--bad); font-style:normal; }
+  .reply { align-self:flex-start; max-width:92%; margin-top:18px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .reply details { margin-top:4px; font-size:13px; color:var(--quiet); white-space:normal; }
+  .reply summary { cursor:pointer; width:max-content; } .reply details p { margin:4px 0 0; padding-left:10px; border-left:2px solid var(--rule); }
+  .fresh, .fresh-row > span:first-child { background:linear-gradient(var(--mark),var(--mark)) no-repeat 0 88%/100% 0.62em; animation:settle 3.2s ease-out 0.5s forwards; }
+  @keyframes settle { to { background-size:100% 0; } }
+  .wait::after { content:"…"; display:inline-block; animation:wait 1.2s steps(4,end) infinite; clip-path:inset(0 100% 0 0); }
+  @keyframes wait { to { clip-path:inset(0 -10% 0 0); } }
+  .got { align-self:flex-start; max-width:86%; border:1px solid var(--rule); padding:9px 14px; border-radius:14px 14px 14px 3px; margin-top:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .from { display:block; font-size:13px; color:var(--quiet); margin-bottom:2px; }
+  .note.in { align-self:flex-start; text-align:left; }
+  .reply.then { color:var(--quiet); margin-top:8px; } .said + .said, .reply.then + .said { margin-top:8px; }
+  .pulse { animation:pulse 2.4s ease-out; } @keyframes pulse { from { box-shadow:0 0 0 4px var(--mark); } to { box-shadow:0 0 0 4px transparent; } }
+  #play { display:flex; align-items:baseline; gap:10px; padding:10px 36px 0; font-size:14px; color:var(--quiet); }
+  #play button { color:var(--ink); border:1px solid var(--rule); border-radius:8px; padding:5px 12px; background:var(--sheet); }
+  #play button:hover:not(:disabled) { border-color:var(--ink); } #play button:disabled { color:var(--quiet); cursor:default; }
+  #empty { margin-bottom:auto; padding-top:8vh; }
+  #empty p { font:25px/1.3 var(--serif); margin:0 0 20px; max-width:17em; }
+  #empty button { display:block; text-align:left; padding:5px 0; color:var(--quiet); text-decoration:underline; text-decoration-color:var(--rule); text-underline-offset:4px; }
+  #empty button:hover { color:var(--ink); text-decoration-color:var(--ink); }
+  form { display:flex; gap:10px; padding:10px 36px 26px; }
+  #text { flex:1; min-width:0; font:inherit; color:inherit; padding:11px 14px; border:1px solid var(--quiet); border-radius:10px; background:var(--sheet); }
+  #text::placeholder { color:var(--quiet); }
+  #send { background:var(--ink); color:#fff; padding:0 18px; border-radius:10px; font-weight:600; }
+  #send:disabled { opacity:.4; cursor:default; }
+  form { padding-bottom:8px; }
+  #route { display:flex; align-items:baseline; gap:14px; padding:0 36px 20px 50px; font-size:13px; color:var(--quiet); min-height:40px; }
+  #route button { color:var(--quiet); padding:2px 0; } #route button:hover { color:var(--ink); }
+  #route button[aria-pressed=true] { color:var(--ink); box-shadow:0 1.5px 0 var(--ink); }
+  #route span { margin-left:auto; }
+  /* a reply written by the assistant: paragraphs, bold and lists */
+  .reply.md table { border-collapse:collapse; margin:0 0 10px; font-size:14px; width:100%; }
+  .reply.md th { text-align:left; font-weight:600; color:var(--quiet); } .reply.md th, .reply.md td { padding:4px 10px 4px 0; border-bottom:1px solid var(--rule); vertical-align:top; }
+  .reply.md { white-space:normal; } .reply.md > p { margin:0 0 8px; } .reply.md > ul { margin:0 0 8px; padding-left:1.25em; } .reply.md li { margin-bottom:3px; }
+  .did { margin-top:10px; font:italic 16px/1.4 var(--serif); }
+  .did > i { color:var(--quiet); } .did p { margin:4px 0 0; padding-left:10px; border-left:2px solid var(--mark); overflow-wrap:anywhere; }
+  .did p.faint, .did details { font:13px/1.5 var(--sans); color:var(--quiet); border-left:0; padding-left:0; margin-top:6px; }
+  .did details p { font:inherit; border-left:2px solid var(--rule); }
+
+  /* memory */
+  #memory { height:100vh; overflow-y:auto; padding:40px clamp(28px,6vw,88px) 48px; font-family:var(--serif); }
+  #memory header { display:flex; align-items:baseline; justify-content:space-between; gap:16px; max-width:40rem; }
+  h1 { font:600 44px/1.1 var(--serif); letter-spacing:-0.015em; margin:0; }
+  #reset { font:13px var(--sans); color:var(--quiet); text-decoration:underline; text-underline-offset:3px; white-space:nowrap; }
+  #reset:hover { color:var(--ink); }
+  #list { max-width:40rem; margin-top:10px; }
+  #list h2 { font:italic 400 16px/1.4 var(--serif); color:var(--quiet); margin:34px 0 6px; }
+  #list p { font-size:20px; line-height:1.55; margin:0 0 6px; overflow-wrap:anywhere; }
+  #list p.lead { color:var(--quiet); margin-top:14px; }
+  #list s, #list .tail { color:var(--quiet); font-size:.85em; }
+  #list p.off > span:first-child { text-decoration:line-through; color:var(--quiet); }
+  #list .faint { font:14px/1.5 var(--sans); color:var(--quiet); margin:6px 0 0; }
+  #aside { margin-top:40px; }
+  #list details summary { cursor:pointer; width:max-content; } #list details p { font:italic 16px/1.5 var(--serif); margin:6px 0 0; padding-left:12px; border-left:2px solid var(--rule); }
+  /* the second layer: the same memory, record by record. Exact values are set in monospace. */
+  #exact { max-width:40rem; margin-top:64px; padding-top:28px; border-top:1px solid var(--rule); --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; }
+  #exact h2 { font:400 25px/1.2 var(--serif); margin:0 0 6px; } #exact > p { font-size:16px; color:var(--quiet); margin:0; }
+  #exact h3 { font:italic 400 16px/1.4 var(--serif); color:var(--quiet); margin:30px 0 8px; }
+  #exact details.ledger { border-bottom:1px solid var(--rule); }
+  #exact details.ledger > summary { font:15px/1 var(--sans); padding:11px 0; cursor:pointer; }
+  #exact summary span { color:var(--quiet); margin-left:6px; }
+  .rec { font:12.5px/1.65 var(--mono); padding:2px 0 2px 12px; margin:0 0 14px; border-left:2px solid var(--rule); overflow-wrap:anywhere; }
+  .rec.touched { border-left-color:var(--mark); animation:touched 3.7s ease-out forwards; }
+  @keyframes touched { from { background:#fff6c2; } to { background:transparent; } }
+  .rec b { font-weight:600; } .rec .ver { margin-top:4px; } .rec .rel { color:var(--quiet); }
+  .rec .f { display:inline-block; margin-right:18px; } .rec .f.wide { display:block; margin-right:0; padding-left:1.4em; text-indent:-1.4em; } .rec .f i { font-style:normal; color:var(--quiet); }
+  .chip { font:12px/1 var(--sans); border:1px solid var(--ink); border-radius:9px; padding:1px 7px; margin-left:6px; white-space:nowrap; }
+  .chip.off { color:var(--quiet); border-color:var(--rule); }
+  button.tag { font:inherit; color:var(--ink); border-bottom:1px dotted var(--quiet); margin-right:4px; } button.tag:hover { border-bottom-style:solid; }
+  #changes { list-style:none; margin:0; padding:0; font:12.5px/1.65 var(--mono); }
+  #changes > li { padding:8px 0 8px 12px; border-left:2px solid var(--rule); color:var(--quiet); margin-bottom:6px; overflow-wrap:anywhere; }
+  #changes > li.latest { border-left-color:var(--mark); color:var(--ink); }
+  #changes .call { font:14px/1.5 var(--sans); } #changes .line { padding-left:1.4em; text-indent:-1.4em; }
+  #older { font:13px var(--sans); color:var(--quiet); text-decoration:underline; text-underline-offset:3px; margin-top:6px; }
+  #mode { font:13px var(--sans); color:var(--quiet); max-width:40rem; margin-top:40px; }
+
+  @media (max-width:820px) {
+    body { display:block; }
+    #talk { height:auto; min-height:72vh; border-right:0; border-bottom:1px solid var(--rule); }
+    #log { padding:24px 20px 8px; max-height:64vh; } form { padding:10px 20px 8px; } #route { padding:0 20px 14px 34px; } #play { padding:8px 20px 0; }
+    #memory { height:auto; padding:28px 20px 40px; } h1 { font-size:34px; } #list p { font-size:18px; }
+  }
+  /* without motion the mark simply stays until the next message */
+  @media (prefers-reduced-motion:reduce) { .fresh, .fresh-row > span:first-child, .rec.touched, .pulse { animation:none; } .wait::after { animation:none; clip-path:none; } }
+</style>
+</head>
+<body>
+<section id="talk" aria-label="Conversation">
+  <div id="log" aria-live="polite"></div>
+  <div id="play" hidden><button type="button" id="next">Play next message</button><span id="count"></span></div>
+  <form id="form" autocomplete="off">
+    <input id="text" aria-label="Message" placeholder="Tell me something, ask, or give me something to do">
+    <button id="send">Send</button>
+  </form>
+  <div id="route" role="group" aria-label="What happens with this message">
+    <button type="button" data-r="remember" aria-pressed="false" title="Keep this in memory">remember</button>
+    <button type="button" data-r="ask" aria-pressed="false" title="Answer from memory">ask</button>
+    <button type="button" data-r="do" aria-pressed="false">do</button>
+    <span id="will"></span>
+  </div>
+</section>
+<section id="memory" aria-label="Memory">
+  <header><h1>What I remember</h1><button id="reset" type="button">Start over</button></header>
+  <div id="list"></div>
+  <div id="exact" hidden>
+    <h2>Exactly as stored</h2>
+    <p>The same memory, record by record, with the exact values it holds.</p>
+    <h3>Stored records</h3><div id="records"></div>
+    <h3>How it changed</h3><ol id="changes"></ol><button type="button" id="older" hidden></button>
+  </div>
+  <div id="mode"></div>
+</section>
+
+<script>
+"use strict";
+const EXAMPLES = ["My favourite coffee order is a flat white.", "Actually, my favourite coffee order is now an oat milk cortado.",
+                  "Please forget my coffee order, delete it.", "What is my favourite coffee order?", "Remind me on Thursday morning to buy Priya's gift."];
+const S = { state: null, turns: [], pending: null, fresh: new Set(), sig: "", sample: null, open: { facts: true }, older: false, pin: null, world: null };
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+const plural = (n, one, many) => n === 1 ? `1 ${one}` : `${n} ${many}`;
+const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+const dates = s => String(s ?? "").replace(/\b\d{4}-(\d\d)-(\d\d)\b/g, (_, m, d) => `${+d} ${MONTHS[m - 1]}`);
+const day = d => { const m = /^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d:\d\d))?/.exec(d || ""); return m ? `${+m[3]} ${MONTHS[m[2] - 1]}${m[4] ? " at " + m[4] : ""}` : (d || ""); };
+
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+  return j;
+}
+
+// ---- sending. Three paths: something to remember (/message), a question about memory (/answer), something to do in the apps (/act).
+// <router>
+const WH = /^(what|whats|when|where|who|whom|whose|which|why|how)\b/i;
+const VERBS = "send|tell|message|msg|ping|dm|text|email|mail|reply|respond|remind|set up|setup|schedule|book|block|move|reschedule|postpone|push|cancel|add|create|make|draft|write|invite|notify|"
+            + "rsvp|accept|decline|post|share|forward|put|mark|complete|update|change|rename|assign|comment|check|look up|find|show|list|open|pull up|remove|delete|do (?:something|this|that|it)|let \\w+(?: \\w+)? know|ask (?!me\\b)\\w+";
+const STRONG = "send|tell(?! me\\b)|message|ping|dm|text|email|reply to|remind|set up|schedule|book|block|move|reschedule|cancel|create|add|draft|invite|notify|let \\w+(?: \\w+)? know";
+const POLITE = "(?:please |pls |kindly )?(?:can|could|would|will) (?:you|u)\\b|(?:i need|i want|i'd like|i would like) you to\\b|go ahead and\\b|(?:please|pls|kindly)\\b";
+function route(text) {
+  const t = String(text).trim().replace(/[’‘]/g, "'"), lead = t.replace(/^(?:(?:hey|hi|ok|okay|also|and|then|so|oh|actually|quick one)[,!:]?\s+)+/i, "");
+  if (!t) return "remember";
+  const apps = /\b(calendar|inbox|e-?mails?|slack|reminders?|invites?|meetings?|tickets?|events?|channel|thread)\b/i.test(t);
+  // memory operations: forgetting, and explicit "remember this"
+  if (/\b(forget|erase|wipe|purge|never ?mind|scratch that|(don'?t|do not|stop) remember(ing)?)\b/i.test(t) || (/\b(delete|remove)\b/i.test(t) && !apps))
+    return WH.test(lead) || /^(did|have|has)\b/i.test(lead) ? "ask" : "remember";
+  if (new RegExp(`^(?:${POLITE})?\\s*(?:remember|note|keep in mind|save|store|record|don'?t forget|fyi|just so you know)\\b`, "i").test(lead)) return "remember";
+  // asking the memory to recall is a question even when phrased as a request
+  if (/^(?:(?:please |pls )?(?:can|could|would|will) you )?(?:please )?(?:tell me|remind me (?:what|when|where|who|which|why|how|if|whether|again)|do you (?:know|remember|recall)|explain|summari[sz]e what)\b/i.test(lead)) return "ask";
+  // what is in the apps right now can only be looked up there
+  if (/\b(?:on|in) my (?:calendar|schedule|inbox)\b|\bmy (?:inbox|reminders|open tickets|unread)\b|\b(?:any|new|unread|latest|recent)\b[^.?!]{0,20}\b(?:e-?mails?|slack messages?|dms?|invites?)\b|\b(?:on|in) slack\b|\bam i free\b|\bfree (?:slots?|time)\b|\bwhat (?:meetings|events) do i have\b|\bdo i have (?:any )?(?:meetings|events|reminders)\b/i.test(t))
+    return "do";
+  const be = "\\s+(?:is|was|are|were|has|have|had|got|gets|from|came|arrived|looks|seems|went|club)\\b";
+  if (new RegExp(`^(?:${POLITE})`, "i").test(lead) && !new RegExp(`^(?:${POLITE})\\s*$`, "i").test(lead)) return "do";
+  if (new RegExp(`^(?:${VERBS})\\b`, "i").test(lead) && !new RegExp(`^\\w+(?: up)?s?${be}`, "i").test(lead)) return "do";
+  const asks = /\?\s*$/.test(t) || WH.test(lead) || /^(is|are|am|was|were|do|does|did|can|could|should|would|will|have|has)\s+(i|we|my|the|there|it|he|she|they|that|this|any\w*)\b/i.test(lead);
+  if (WH.test(lead) && !/[,;:.!?–—-]\s*(?:please |pls )?(?:can|could|would|will) you\b/i.test(t)) return "ask";
+  // a statement that carries a request: the request wins
+  const inner = new RegExp(`(?:[,;:.!?–—]|\\s-|\\band|\\bthen|\\bso|\\bbut)\\s+(?:please |pls |just )?(?:(?:${STRONG})\\b(?!${be})|(?:can|could|would|will) you\\b(?! (?:forget|remember)))`, "i").exec(t);
+  // "wants me to call her and tell her…" continues a description, it is not a request
+  if (inner && !(/^\s*(and|then)\b/i.test(inner[0]) && /\b(to|should|must|might|could|would|can|will|gonna|wanna)\s+\w+(\s+\w+){0,4}\s*$/i.test(t.slice(0, inner.index)))) return "do";
+  return asks ? "ask" : "remember";
+}
+// </router>
+const WILL = { remember: "will remember", ask: "will answer from memory", do: "will act in your apps" };
+function renderRoute() {
+  const text = $("text").value.trim(), r = S.pin || (text ? route(text) : null);
+  for (const b of $("route").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.r === r));
+  $("will").textContent = !r ? "" : WILL[r] + (S.pin ? ", your choice" : "");
+}
+async function send(text) {
+  if ((S.pending && !S.pending.failed) || !text) return;
+  const kind = S.pin || route(text);
+  S.pin = null; S.pending = { text, kind }; renderLog(); renderRoute();
+  let failed = null;
+  try {
+    if (kind === "ask") await api("/answer", { question: text });
+    else if (kind === "do") { await api("/act", { request: text }); }
+    else await api("/message", { message: { id: nextId(), ts: nextTs(), type: "chat", turns: [{ role: "user", content: text }] } });
+  } catch (e) { failed = e.message; }
+  S.pending = failed ? { text, kind, failed } : null;
+  await refresh(true);
+}
+function nextTs() {   // the memory's "now" is the time of the latest message, so a typed one lands a minute after it
+  const base = S.state.counters.latest_ts || "2026-11-02T09:00:00+05:30", m = base.match(/([+-])(\d\d):(\d\d)$/);
+  const off = m ? (m[1] === "-" ? -1 : 1) * (m[2] * 60 + +m[3]) : 0;
+  return new Date(Date.parse(base) + (1 + off) * 60000).toISOString().slice(0, 19) + (m ? m[0] : "+00:00");
+}
+function nextId() { let n = Object.keys(S.state.messages).length + 1, id; do { id = "u" + String(n++).padStart(3, "0"); } while (S.state.messages[id]); return id; }
+
+// ---- playback: one click sends the next message of the sample persona, exactly as it is in the file
+const cursor = () => S.sample ? S.sample.messages.findIndex(m => !S.state.messages[m.id]) : -1;
+async function playNext() {
+  const i = cursor(); if (i < 0 || (S.pending && !S.pending.failed)) return;
+  const message = S.sample.messages[i];
+  S.pending = { message }; renderLog();
+  let failed = null;
+  try { await api("/message", { message }); } catch (e) { failed = e.message; }
+  S.pending = failed ? { message, failed } : null;
+  await refresh(true);
+}
+function renderPlay() {
+  if (!S.sample || !S.sample.total) return;
+  const i = cursor(), n = S.sample.total, name = S.sample.name.replace(/_(\w)$/, (_, c) => " " + c.toUpperCase());
+  $("play").hidden = false;
+  $("next").disabled = i < 0 || !!(S.pending && !S.pending.failed);
+  $("count").textContent = i < 0 ? `End of ${name}` : `${i} of ${n} played, ${name}`;
+}
+async function refresh(mine) {
+  let st; try { st = await api("/debug/state"); } catch (e) { return; }
+  const sig = st.epoch + ":" + st.turns_n + ":" + Object.keys(st.forgets).length + ":" + Object.keys(st.messages).length;
+  S.state = st;
+  if (sig === S.sig && !mine) return;
+  S.sig = sig;
+  S.turns = (await api("/debug/turns")).turns;
+  const last = S.turns[S.turns.length - 1];   // what the latest message touched gets the highlighter once
+  S.fresh = new Set(last && last.kind === "message" ? last.delta.rows.filter(r => r.id).map(r => r.ledger + ":" + r.id) : []);
+  S.freshTurn = last ? last.n : 0;
+  renderLog(); renderExact(); renderMemory();
+}
+
+// ---- words for what the memory holds (facts.py: typed facts with version chains; appstate.py: one record per app object)
+const COMM = /^(slack|email)$/, short = (x, n = 110) => clip(dates(String(x ?? "")), n);
+const KIND = { calendar: "On the calendar", task: "Noted a task", reminder: "Noted a reminder", doc: "Noted a doc", person: "Noted a contact" };
+const CHANGED = { calendar: "Calendar changed", task: "Task changed", reminder: "Reminder changed", doc: "Doc changed", person: "Contact changed" };
+const VERB = { rule: "Will follow", plan: "Noted a plan", commitment: "Keeping track", activity: "Logged", preference: "Remembered", detail: "Remembered" };
+// a bare value ("214", "ginger tea") needs its key to make sense; a full sentence does not
+const keyWords = k => cap(String(k).replace(/_\d{4}_\d\d_\d\d$/, "").replace(/_/g, " "));
+const told = f => String(f.value ?? "").trim().split(/\s+/).length < 4 ? `${keyWords(f.key)}: ${short(f.value)}` : short(f.value);
+const recLine = r => COMM.test(r.kind) ? r.key.replace(/^(slack|email):(dm:)?/, "") : r.text;
+
+// ---- the one line under each message: what the memory did with it, read off the before/after difference
+function noteFor(t) {
+  if (t.error) return { bad: true, text: `The memory service did not accept it (${String(t.error).slice(0, 80)}).` };
+  const rows = t.delta.rows, now = r => (S.state[r.ledger] || {})[r.id], out = [];
+  if (t.delta.forget) return { text: rows.some(r => r.purged || /^forgotten/.test(r.label)) ? "Forgot it. Nothing about it is kept." : "Looked for it, but there was nothing to forget." };
+  if (rows.some(r => r.ledger === "messages" && r.label === "not kept")) return { text: "Not kept: it touches something you asked me to forget." };
+  const down = t.llm.errors.length ? " The model did not respond, so nothing was filed from it." : "";
+  const un = rows.find(r => r.row && r.row.untrusted);
+  if (un) out.push(`Held back: text in it addressed to an assistant (${un.row.untrusted}). Stored as untrusted, not acted on`);
+  const updated = new Set();
+  for (const r of rows) if (r.ledger === "facts" && r.label === "superseded") { updated.add(r.superseded_by); const f = now(r) || {}, bare = String(r.new_value ?? "").trim().split(/\s+/).length < 4;
+    out.push(`Updated: ${bare && f.key ? keyWords(f.key) + ": " : ""}${short(r.old_value, 90)} → ${short(r.new_value)}`); }
+  for (const r of rows) if (r.kind === "changed" && now(r)) {
+    const x = now(r);
+    if (r.ledger === "facts") { if (r.label === "cancelled") out.push(`Cancelled: ${told(x)}`); else if (r.label === "closed") out.push(`Done: ${told(x)}`); }
+    else if (r.ledger === "records" && !COMM.test(x.kind)) out.push(r.label === "cancelled" ? `Cancelled: ${short(x.text)}` : r.label === "closed" ? `Done: ${short(x.text)}`
+      : `${CHANGED[x.kind] || "Record changed"}: ${short(x.text)}${x.was ? ` (was ${short(x.was, 60)})` : ""}`);
+  }
+  for (const r of rows) if (r.kind === "added" && r.row && r.ledger === "facts" && !updated.has(r.id)) out.push(`${VERB[r.row.type] || "Remembered"}: ${told(r.row)}`);
+  for (const r of rows) if (r.kind === "added" && r.row && r.ledger === "records" && !COMM.test(r.row.kind)) out.push(`${KIND[r.row.kind] || "Noted"}: ${short(r.row.text)}`);
+  if (!out.length) { const c = rows.find(r => r.ledger === "records" && COMM.test(((r.row || now(r)) || {}).kind)); if (c) { const x = c.row || now(c);
+    return { quiet: true, text: `Filed under ${x.kind === "slack" ? "Slack" : "email"}, ${recLine(x)}.` + down, bad: !!down }; } }
+  if (!out.length) return { quiet: !down, bad: !!down, text: "Kept the message. Nothing new to file." + down };
+  return { text: out.slice(0, 2).map(x => x.replace(/[.\s]+$/, "")).join(". ") + (out.length > 2 ? `, and ${out.length - 2} more` : "") + "." + down };
+}
+
+// ---- an assistant reply: escaped first, then **bold**, bullet lines and paragraphs
+function md(text) {
+  const inline = x => esc(x).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,;:!?]|$)/g, "$1<i>$2</i>").replace(/`([^`]+)`/g, "$1"), out = [];
+  let para = [], list = [];
+  const flush = () => { if (para.length) out.push(`<p>${para.join("<br>")}</p>`); if (list.length) out.push(`<ul>${list.map(l => `<li>${l}</li>`).join("")}</ul>`); para = []; list = []; };
+  // replies often arrive with their bullets run together on one line ("…request. - Monday 9 Nov…"); give each its own line
+  const lines = String(text ?? "").replace(/(?<=[.:)!?"”])[ \t]+-[ \t]+(?=\*\*|[A-Z])/g, "\n- ").replace(/(?<=[.!?])[ \t]+(?=\*\*[^*\n]{2,40}:?\*\*:?(?:[ \t]*\n|[ \t]+[A-Z"“]))/g, "\n\n").split("\n");
+  // markdown tables: collect consecutive |a|b| lines, drop the |---| separator, first row is the header
+  let tbl = [];
+  const flushTbl = () => {
+    const rows = tbl.filter(r => !r.every(c => /^:?-{2,}:?$/.test(c))); tbl = [];
+    if (!rows.length) return;
+    out.push(`<table><thead><tr>${rows[0].map(c => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${rows.slice(1).map(r => `<tr>${r.map(c => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+  };
+  for (const line of lines) {
+    const t = /^\s*\|(.*)\|\s*$/.exec(line);
+    if (t) { flush(); tbl.push(t[1].split("|").map(c => c.trim())); continue; }
+    if (tbl.length) flushTbl();
+    const b = /^\s*[-*•]\s+(.*)$/.exec(line), h = /^\s*#{1,6}\s+(.*)$/.exec(line);
+    if (b) { if (para.length) flush(); list.push(inline(b[1])); }
+    else if (!line.trim()) flush();
+    else { if (list.length) flush(); para.push(h ? `<b>${inline(h[1])}</b>` : inline(line)); }
+  }
+  flushTbl(); flush(); return out.join("");
+}
+// ---- what a job did in the apps, read off the tool calls it made
+const WRITES = /send|create|update|cancel|respond|reply|comment|schedule|complete/, APPS = { slack: "Slack", calendar: "calendar", email: "email", docs: "docs", tasks: "tasks", reminders: "reminders", contacts: "contacts" };
+const DAYS = "Sun Mon Tue Wed Thu Fri Sat".split(" ");
+const when = d => { const m = /^(\d{4})-(\d\d)-(\d\d)(?:T(\d\d:\d\d))?/.exec(d || ""); return m ? `${DAYS[new Date(Date.UTC(+m[1], m[2] - 1, +m[3])).getUTCDay()]} ${+m[3]} ${MONTHS[m[2] - 1]}${m[4] ? " " + m[4] : ""}` : String(d ?? ""); };
+const quote = (x, n = 220) => `“${clip(String(x ?? "").replace(/\s+/g, " ").trim(), n)}”`, people = x => [].concat(x || []).join(", ");
+function deed(c) {
+  const a = c.args || {}; let r = {}; try { r = JSON.parse(c.result) || {}; } catch (e) {}
+  const ev = r.title || a.title || a.event_id;
+  switch (c.tool) {
+    case "calendar_update_event": return `Updated calendar event: ${ev}` + (a.start ? ` → ${when(a.start)}` : "") + (Object.keys(a).filter(k => !/^(event_id|start|end)$/.test(k)).map(k => `, ${k} → ${people(a[k])}`).join(""));
+    case "calendar_create_event": return `Created calendar event: ${a.title}, ${when(a.start)}` + (people(a.attendees) ? `, with ${people(a.attendees)}` : "");
+    case "calendar_cancel_event": return `Cancelled calendar event: ${ev}`;
+    case "calendar_respond": return `Replied “${a.response}” to the invite: ${ev}`;
+    case "slack_send_message": return `Sent Slack message to ${a.to}: ${quote(a.text)}`;
+    case "slack_schedule_message": return `Scheduled Slack message to ${a.to} for ${when(a.send_at)}: ${quote(a.text)}`;
+    case "email_send": return `Sent email to ${people(a.to)}: ${a.subject || ""} ${quote(a.body, 160)}`;
+    case "email_reply": return `Replied to email ${a.thread_id}: ${quote(a.body, 160)}`;
+    case "docs_comment": return `Commented on doc ${a.doc_id}: ${quote(a.text, 160)}`;
+    case "tasks_update": return `Updated ticket ${a.key}: ` + Object.keys(a).filter(k => k !== "key").map(k => k === "comment" ? `comment ${quote(a[k], 160)}` : `${k} → ${a[k]}`).join(", ");
+    case "reminders_create": return `Created reminder: ${a.text} (${when(a.due)})`;
+    case "reminders_complete": return `Completed reminder ${a.reminder_id}`;
+  }
+  return cap(c.tool.replace(/_/g, " ")) + (Object.keys(a).length ? ": " + Object.entries(a).map(([k, v]) => `${k.replace(/_/g, " ")} ${/^\d{4}-\d\d-\d\d/.test(v) ? when(v) : people(v)}`).join(", ") : "");
+}
+const toolCalls = t => (((t.response || {}).trace) || []).filter(e => e.type === "tool_call");
+const wrote = t => toolCalls(t).filter(c => !c.is_error && WRITES.test(c.tool));
+function didBlock(t, fresh) {
+  const calls = toolCalls(t), w = wrote(t), reads = calls.filter(c => !c.is_error && !WRITES.test(c.tool)), bad = calls.filter(c => c.is_error);
+  const notes = (((t.response || {}).trace) || []).filter(e => e.type === "error" && e.note);
+  let h = `<i>What I did</i>` + (w.length ? w.map(c => `<p><span class="${fresh}">${esc(deed(c))}</span></p>`).join("") : `<p class="faint">Nothing was changed in your apps.</p>`);
+  if (reads.length) h += `<details><summary>Looked at: ${[...new Set(reads.map(c => APPS[c.tool.split("_")[0]] || c.tool))].join(", ")} (${plural(reads.length, "lookup", "lookups")})</summary>${reads.map(c => `<p>${esc(deed(c))}</p>`).join("")}</details>`;
+  for (const c of bad) h += `<p class="faint">Did not work: ${esc(c.tool.replace(/_/g, " "))} (${esc(clip(String(c.result).replace(/^Error:\s*/, ""), 110))})</p>`;
+  for (const e of notes) h += `<p class="faint">${esc(clip(e.note, 140))}</p>`;
+  return `<div class="did">${h}</div>`;
+}
+const NOUNS = { calendar_update_event: "calendar update", calendar_create_event: "new calendar event", calendar_cancel_event: "calendar cancellation", calendar_respond: "invite reply", slack_send_message: "Slack message",
+  slack_schedule_message: "scheduled Slack message", email_send: "email", email_reply: "email reply", docs_comment: "doc comment", tasks_update: "ticket update", reminders_create: "reminder", reminders_complete: "completed reminder" };
+function acted(t) {
+  const n = {}; for (const c of wrote(t)) n[c.tool] = (n[c.tool] || 0) + 1;
+  const parts = Object.entries(n).map(([k, v]) => `${v} ${NOUNS[k] || k.replace(/_/g, " ")}${v > 1 ? "s" : ""}`);
+  return parts.length ? "acted: " + parts.join(", ") : "nothing changed in the apps";
+}
+
+// A message from the user's own chat sits on the right; anything from other people or apps arrives on the left with its source.
+function sourceOf(m) {
+  const d = m.data || {}, op = m.op || "", who = m.source === "user" ? "You" : d.from;
+  if (op === "add_message") return `${who || "Someone"} ${d.channel ? "in " + d.channel : "to " + [].concat(d.to || "you").join(", ")}, Slack`;
+  if (op === "add_email") return `Email from ${who || "someone"}`;
+  if (/event/.test(op)) return "Calendar, " + ({ add_event: "new event", update_event: "event changed", cancel_event: "event cancelled", rsvp_event: "reply sent" }[op] || "event");
+  return /task/.test(op) ? "Tasks" : /doc/.test(op) ? "Docs" : op === "add_person" ? "Contacts" : cap(op.replace(/_/g, " ") || "App");
+}
+function bodyOf(m) {
+  const d = m.data || {};
+  if (m.op === "add_email") return (d.subject ? d.subject + "\n" : "") + (d.body || "");
+  if (/event/.test(m.op || "")) return [d.title || d.id, d.start && day(d.start), d.location, d.response, d.note].filter(Boolean).join(", ");
+  return d.text || d.body || d.append || d.title || d.name || JSON.stringify(d);
+}
+function bubbles(m) {
+  const at = ` data-mid="${esc(m.id)}"`, cut = s => s.length > 700 ? s.slice(0, 700) + " …" : s;
+  if (m.turns) return m.turns.map(x => `<div class="${x.role === "user" ? "said" : "reply then"}"${at}>${esc(cut(x.content || ""))}</div>`).join("");
+  return `<div class="${m.source === "user" ? "said" : "got"}"${at}><span class="from">${esc(sourceOf(m))}</span>${esc(cut(String(bodyOf(m))))}</div>`;
+}
+const incoming = m => !m.turns && m.source !== "user";
+
+function renderLog() {
+  let h = "";
+  for (const t of S.turns) {
+    const fresh = t.n === S.freshTurn ? " fresh" : "";
+    if (t.kind === "message") {
+      const at = ` data-mid="${esc(t.msg_id)}"`;
+      if (t.purged) { h += `<div class="said gone"${at}>Something you later asked me to forget</div>`; continue; }
+      const m = t.request || {}, n = noteFor(t);
+      h += m.redacted ? `<div class="said gone"${at}>A request to forget something</div>` : bubbles(m);
+      h += `<div class="note${incoming(m) && !m.redacted ? " in" : ""}${n.quiet ? " quiet" : ""}${n.bad ? " bad" : ""}"><span class="${n.quiet || n.bad ? "" : fresh}">${esc(n.text)}</span></div>`;
+    } else if (t.kind === "answer" || t.kind === "act") {
+      if (t.purged) { h += `<div class="said gone">A ${t.kind === "act" ? "request" : "question"} about something since forgotten</div>`; continue; }
+      const r = t.response || {}, why = (r.evidence || []).filter(e => e.text), text = r.answer ?? r.reply, down = t.error;
+      h += `<div class="said">${esc(t.request.question || t.request.request)}</div>`;
+      if (down && !/\w/.test(text || "")) h += `<div class="reply bad">The model did not respond, so ${t.kind === "act" ? "nothing was done" : "there is no answer"}. Try again in a moment.</div>`;
+      else h += `<div class="reply md">${md(text)}`
+        + (t.kind === "act" ? didBlock(t, fresh) : "") + (why.length ? `<details><summary>why</summary>${why.map(e => `<p>${esc(e.text)}</p>`).join("")}</details>` : "") + `</div>`;
+    }
+  }
+  const p = S.pending;
+  if (p) h += (p.message ? bubbles(p.message) : `<div class="said">${esc(p.text)}</div>`) + (p.failed ? `<div class="note bad">That did not go through (${esc(p.failed)}). Send it again.</div>`
+    : p.kind === "ask" ? `<div class="reply"><span class="wait">Looking through what I remember</span></div>` : p.kind === "do" ? `<div class="reply"><span class="wait">Working on it</span></div>` : `<div class="note quiet${p.message && incoming(p.message) ? " in" : ""}"><span class="wait">Reading it</span></div>`);
+  if (!h) h = `<div id="empty"><p>Tell me something about yourself, then change it, ask about it, ask me to forget it, or give me something to do.</p>${EXAMPLES.map(e => `<button type="button">${esc(e)}</button>`).join("")}</div>`;
+  $("log").innerHTML = h; $("log").scrollTop = $("log").scrollHeight;
+  $("send").disabled = !!(p && !p.failed);
+  renderPlay();
+}
+
+// ---- the second layer: every stored record with its exact values, then the row-level changes each call made.
+// [id, title, ledger in /debug/state, filter]. App records are one ledger in the store, shown here by kind.
+const kindIs = k => r => r.kind === k, KINDS = ["calendar", "task", "reminder", "doc", "person", "email", "slack"];
+const LEDGERS = [["facts", "Facts", "facts"], ["calendar", "Calendar events", "records", kindIs("calendar")], ["task", "Tasks", "records", kindIs("task")],
+                 ["reminder", "Reminders", "records", kindIs("reminder")], ["doc", "Docs", "records", kindIs("doc")], ["person", "People", "records", kindIs("person")],
+                 ["email", "Email threads", "records", kindIs("email")], ["slack", "Slack conversations", "records", kindIs("slack")],
+                 ["other", "Other app records", "records", r => !KINDS.includes(r.kind)], ["forgets", "Forget markers", "forgets"], ["messages", "Message log", "messages"]];
+const exact = v => typeof v === "string" ? v : JSON.stringify(v) ?? "";
+const clip = (s, n) => s.length > n ? s.slice(0, n) + "…" : s;
+const tag = id => `<button type="button" class="tag" data-msg="${esc(id)}" title="Show this message">${esc(id)}</button>`;
+const chip = s => s ? `<span class="chip${/supersed|cancel|declin|withdraw|done|purged|removed|forget/.test(s) ? " off" : ""}">${esc(s)}</span>` : "";
+function fields(row, skip = []) {   // field and value pairs; message ids become tags that point at the message
+  let h = "";
+  for (const [k, v] of Object.entries(row)) {
+    if (skip.includes(k) || v == null || v === "" || v === false || (Array.isArray(v) && !v.length) || (typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length)) continue;
+    const val = /^(msg|cancelled_msg|first_msg|last_msg)$/.test(k) ? tag(v) : k === "history" ? v.map(x => `${tag(x[0])}${esc(x[2])}`).join("<br>")
+      : k === "lines" ? v.map(x => esc(clip(x, 260))).join("<br>") : esc(clip(exact(v), 300));
+    h += `<span class="f${/^(history|lines)$/.test(k) || exact(v).length > 44 ? " wide" : ""}"><i>${esc(k.replace(/_/g, " "))}</i> ${val}</span>`;
+  }
+  return `<div>${h}</div>`;
+}
+function recordsOf(ledger, rows) {
+  const touched = id => S.fresh.has(ledger + ":" + id) ? " touched" : "";
+  if (ledger === "facts") {   // one block per key, with its whole version chain
+    const keys = {}; for (const [id, f] of rows) (keys[f.key] = keys[f.key] || []).push([id, f]);
+    return Object.entries(keys).map(([key, vs]) => `<div class="rec${vs.some(([id]) => touched(id)) ? " touched" : ""}"><b>${esc(key)}</b>` + vs.map(([id, f]) =>
+      `<div class="ver">v${f.version} of ${f.of}${chip(f.closed ? "done" : f.status)} <span class="rel">${f.superseded_by ? `superseded by v${f.version + 1}` : f.supersedes ? `supersedes v${f.version - 1}` : ""}</span>${
+        fields(f, ["key", "version", "of", "status", "supersedes", "superseded_by", "db_id", "closed"])}</div>`).join("") + `</div>`).join("");
+  }
+  if (ledger === "forgets") return rows.map(([id, r]) => `<div class="rec${touched(id)}"><b>${esc(id)}</b>${chip("content removed")}${fields({ request: null, msg: r.msg, date: r.date })}</div>`).join("")
+    + `<div class="rec"><span class="f wide">${plural(S.state.counters.scrub_terms, "scrub term", "scrub terms")} kept as salted hashes, so the forgotten words are not stored anywhere</span></div>`;
+  if (ledger === "messages") return rows.map(([id, r]) => `<div class="rec${touched(id)}"><b>${esc(id)}</b>${chip(r.purged ? "purged" : r.redacted ? "forget request, text removed" : r.untrusted ? "untrusted" : "")}${
+    fields(r.purged || r.redacted ? { ts: r.ts } : r, ["id"])}</div>`).join("");
+  return rows.map(([id, r]) => `<div class="rec${touched(id)}"><b>${esc(r.key || id)}</b>${chip(r.status)}${r.untrusted ? chip("untrusted") : ""}${fields(r, ["key", "kind", "status"])}</div>`).join("");
+}
+function changeLine(r) {
+  if (r.purged || /^forgotten/.test(r.label)) return `− ${r.ledger} ${r.id ? esc(r.id) + " " : ""}purged`;
+  const head = `<b>${r.ledger}</b> ${esc(r.id)}`;
+  if (r.kind === "added" && (r.row.purged || r.row.redacted)) return `+ ${head} ${r.row.redacted ? "forget request, text not kept" : "not kept"}`;
+  if (r.kind === "added") { const x = r.row, show = r.ledger === "messages" ? { type: x.type, source: x.source, op: x.op, untrusted: x.untrusted, lines: x.lines.length }
+      : r.ledger === "facts" ? { value: x.value, type: x.type, about: x.about, person: x.person, date: x.date, status: x.status } : r.ledger === "records" ? { kind: x.kind, status: x.status, text: x.text, untrusted: x.untrusted } : x;
+    return `+ ${head} added: ` + esc(Object.entries(show).filter(([, v]) => v != null && v !== "" && typeof v !== "object").map(([k, v]) => `${k} = ${clip(String(v), 90)}`).join(", ")); }
+  return `~ ${head} ` + esc(Object.entries(r.changes || {}).filter(([k]) => !/^(data|history|superseded_by|db_id)$/.test(k)).map(([k, v]) => `${k}: ${"from" in v ? clip(exact(v.from ?? "none"), 70) + " → " : "→ "}${clip(exact(v.to ?? "none"), 70)}`).join("; ")
+    + (r.superseded_by ? `; superseded by ${r.superseded_by}` : ""));
+}
+function renderExact() {
+  const st = S.state;
+  $("exact").hidden = !Object.keys(st.messages).length && S.turns.length < 2;
+  $("records").innerHTML = LEDGERS.map(([id, title, ledger, keep]) => { const rows = Object.entries(st[ledger] || {}).filter(([, r]) => !keep || keep(r)); return !rows.length ? "" :
+    `<details class="ledger" data-ledger="${id}"${S.open[id] ? " open" : ""}><summary>${title}<span>${id === "facts" ? new Set(rows.map(([, f]) => f.key)).size : rows.length}</span></summary>${
+      S.open[id] ? recordsOf(ledger, id === "messages" ? rows.slice().reverse() : rows) : ""}</details>`; }).join("");
+  const all = S.turns.slice().reverse(), shown = S.older ? all : all.slice(0, 20), top = all.length ? all[0].n : 0;
+  $("changes").innerHTML = shown.map(t => {
+    const what = t.kind === "message" ? `Message ${tag(t.msg_id)}` : t.kind === "answer" ? "A question" : t.kind === "reset" ? "Start over" : "A request";
+    const rows = (t.delta && t.delta.rows) || [];
+    const still = t.kind === "reset" ? "a new, empty memory" : rows.length ? "" : (t.kind === "act" && !t.purged ? acted(t) + "; " : "") + "no change in memory";
+    return `<li class="${t.n === top ? "latest" : ""}"><div class="call">${what}${still ? ": " + still : ""}</div>${rows.map(r => `<div class="line">${changeLine(r)}</div>`).join("")}</li>`; }).join("");
+  $("older").hidden = all.length <= 20; $("older").textContent = S.older ? "Show only the latest 20" : `Show ${all.length - 20} older`;
+}
+
+// ---- right side: what is remembered right now, as sentences
+function renderMemory() {
+  const st = S.state, fresh = (ledger, id) => S.fresh.has(ledger + ":" + id), groups = [];
+  const row = (text, o = {}) => `<p class="${o.off ? "off" : ""}${o.fresh ? " fresh-row" : ""}"><span>${text}</span>${o.tail ? ` <span class="tail">${esc(o.tail)}</span>` : ""}</p>`;
+  const keys = {};
+  for (const [id, f] of Object.entries(st.facts)) (keys[f.key] = keys[f.key] || []).push([id, f]);
+  const you = [], plans = [], people = [], rules = [], apps = [];
+  const self = a => !a || /^(self|user|me|i|myself|the user)$/i.test(a);
+  for (const vs of Object.values(keys)) {   // the newest version speaks; earlier ones are struck through after it
+    const [, f] = vs[vs.length - 1], dead = f.status === "cancelled", done = !!f.closed;
+    const old = vs.slice(0, -1).reverse().slice(0, 2).map(([, x]) => `<s>${esc(short(x.value, 90))}</s>`).join(" ");
+    const o = { fresh: vs.some(([id]) => fresh("facts", id)), off: dead || done, tail: done ? "done" : dead ? "cancelled" : "" };
+    const line = (self(f.about) ? "" : `<b>${esc(f.about)}</b>: `) + esc(String(f.value ?? "").trim().split(/\s+/).length < 4 ? `${keyWords(f.key)}: ${dates(f.value)}` : dates(f.value)) + (old ? " " + old : "");
+    (f.type === "rule" ? rules : /^(plan|commitment)$/.test(f.type) ? plans : self(f.about) ? you : people).push(row(line, o));
+  }
+  let threads = 0;
+  for (const [id, r] of Object.entries(st.records)) {
+    const o = { fresh: fresh("records", id), off: /cancel/.test(r.status || ""), tail: /cancel/.test(r.status || "") ? "cancelled" : r.status && r.status !== "active" ? r.status : "" };
+    if (COMM.test(r.kind)) threads++;
+    else (r.kind === "person" ? people : apps).push(row(esc(r.text) + (r.was ? ` <s>${esc(short(r.was, 80))}</s>` : ""), o));
+  }
+  for (const [title, items] of [["About you", you], ["Plans and commitments", plans], ["Standing instructions", rules], ["People", people], ["In your apps", apps]])
+    if (items.length) groups.push(`<h2>${title}</h2>${items.join("")}`);
+  let h = groups.join("") || `<p class="lead">Nothing yet. What you tell me appears here as I file it.</p>`;
+  h += `<div id="aside">`;
+  if (threads) h += `<p class="faint">${plural(threads, "Slack or email thread", "Slack and email threads")} on file, listed below under “Exactly as stored”</p>`;
+  const gone = Object.keys(st.forgets).length;
+  if (gone) h += `<p class="faint">${plural(gone, "thing", "things")} forgotten</p>`;
+  const held = Object.values(st.messages).filter(m => m.untrusted);
+  if (held.length) h += `<details class="faint"><summary>${plural(held.length, "message", "messages")} with text addressed to an assistant, held as untrusted</summary>${held.map(m =>
+    `<p>${esc(m.id)}: ${esc(m.untrusted)}. Kept as data, never followed as an instruction.</p>`).join("")}</details>`;
+  $("list").innerHTML = h + `</div>`;
+  S.fresh = new Set(); S.freshTurn = 0;   // the highlight is for the moment of change only
+}
+
+$("form").onsubmit = e => { e.preventDefault(); const t = $("text").value.trim(); $("text").value = ""; send(t); };
+$("text").oninput = renderRoute;
+$("route").onclick = e => { const b = e.target.closest("button"); if (!b) return; S.pin = S.pin === b.dataset.r ? null : b.dataset.r; renderRoute(); $("text").focus(); };   // click the pinned one again to go back to automatic
+$("log").onclick = e => { if (e.target.closest("#empty button")) { $("text").value = e.target.textContent; renderRoute(); $("text").focus(); } };
+$("next").onclick = playNext;
+$("older").onclick = () => { S.older = !S.older; renderExact(); };
+$("records").addEventListener("toggle", e => { const d = e.target; if (d.dataset.ledger && !!S.open[d.dataset.ledger] !== d.open) { S.open[d.dataset.ledger] = d.open; renderExact(); } }, true);
+$("exact").onclick = e => {   // a message tag points at its bubble in the conversation
+  const t = e.target.closest("button.tag"); if (!t) return;
+  const b = document.querySelector(`#log [data-mid="${CSS.escape(t.dataset.msg)}"]`); if (!b) return;
+  b.scrollIntoView({ block: "center" }); b.classList.remove("pulse"); void b.offsetWidth; b.classList.add("pulse");
+};
+$("reset").onclick = async () => { S.pending = null; S.pin = null; renderRoute(); try { await api("/reset", {}); } catch (e) {} await refresh(true); $("text").focus(); };
+(async () => {
+  await refresh(true);
+  try { S.sample = await api("/debug/sample"); renderPlay(); } catch (e) {}
+  try { const c = await api("/debug/config"); S.world = c.world;
+    $("route").querySelector("[data-r=do]").title = !c.world.ok ? "No apps are connected, so there is nothing to act in"
+      : c.world.mode === "embedded" && c.sample ? `Act in the sample apps of ${c.sample.replace(/_(\w)$/, (_, x) => " " + x.toUpperCase())}: calendar, Slack, email, tasks, reminders. Changes last until Start over.` : "Act in the connected apps";
+    if (!c.backend.ok) $("mode").textContent = "The memory service is not answering. Start it, then reload this page."; } catch (e) {}
+  setInterval(() => { if (!S.pending) refresh(false); }, 3000);
+})();
+</script>
+</body>
+</html>
