@@ -1,21 +1,20 @@
-"""Memory system: HTTP-facing class used by server.py.
+"""MemorySystem: the HTTP-facing class used by server.py (reset / add_message / answer / act). Design: MEMORY.md.
 
-Memory phase 1 (rawstore.py): every /message is stored verbatim + indexed (SQLite FTS5/BM25), /answer retrieves the top
-raw lines and makes ONE model call; /act runs a ReAct tool loop (agent.py) over the mock world's tools (mcp_client.py).
-Supersede/forget logic is NOT built yet: see the `# TODO(memory layer)` hooks below.
-
-Every LLM call goes through llm_chat()/llm() below, using OPENAI_BASE_URL / OPENAI_API_KEY / MODEL.
-At evaluation the proxy allows one model, 8,000 input tokens per call and a budget per request.
-
-IMPORTANT - the allowed model is a reasoning model. With a small max_tokens it may spend the
-whole budget on reasoning and return EMPTY content. Our proxy sets reasoning effort to "none"
-so through OPENAI_BASE_URL you get normal replies at any max_tokens. If you ever call OpenRouter
-directly in development, pass reasoning={"effort": "none"} or allow 1500+ max_tokens.
+/message  store the message verbatim (SQLite is the source of truth) + FTS5/BM25 lines (rawstore.py); app events update
+          keyed records, no model call (appstate.py); a chat message (and inbound slack / email / doc) gets ONE extraction
+          call that adds / updates (supersedes) / cancels facts (facts.py); a forget request is scoped by ONE call and
+          really deleted first, then scrub terms guard everything new (safety.py).
+/answer   RULES / OPEN / STATE / APP / BM25 lines packed under a 3,600-token estimate -> ONE model call -> evidence = shown ids.
+/act      context pack (NOW, rules, facts, commitments) + ReAct tool loop (agent.py) behind safety.SafeClient write guards.
+Every LLM call goes through llm_chat() (OPENAI_BASE_URL / OPENAI_API_KEY / MODEL) under the client-side budgets of budgets.py;
+the gateway allows one model, 8,000 input tokens per call and a budget per request. The model is a reasoning model: llm_chat
+sends reasoning effort "none", otherwise a small max_tokens is spent on hidden reasoning and the reply comes back EMPTY.
 """
 from __future__ import annotations
 
 import functools
 import json
+import re
 import os
 import time
 import traceback
@@ -175,6 +174,32 @@ INBOUND_CUTOFF_S = 14 * 60    # cumulative time in inbound extraction calls afte
 ANSWER_RETRY_MARGIN = 60      # est. tokens kept free when deciding whether a second /answer call is affordable
 
 
+ACT_RETRY_MIN_CALLS = 3       # the claimed-write retry runs only when at least this many model calls are left
+ACT_RETRY_NOTE = ("NOTE: the previous attempt replied as if it had acted, but no write tool was called, so nothing was "
+                  "done. Call the write tool now, then reply.")
+_NEG = r"(?:not|n't|never|nothing|no|without|unable\s+to|couldn't|could\s+not|cannot|can't|didn't|did\s+not|won't|haven't|hasn't)"
+_CLAIM_RE = re.compile(r"\b(?:sent|scheduled|created|booked|moved|posted|replied|updated|rescheduled|set\s+(?:a|the|your)\s+reminder)\b"
+                       r"|^\s*done\b", re.I)
+_NEG_RE = re.compile(r"\b" + _NEG + r"\b[^.!?\n]{0,40}$", re.I)
+_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def claims_write(reply) -> bool:
+    """Does the reply say something was sent / scheduled / created / ... ('Done')? A negated claim ('I have not sent
+    anything', 'could not be sent') does not count."""
+    for sent in _SPLIT_RE.split(str(reply or "")):
+        for m in _CLAIM_RE.finditer(sent):
+            if not _NEG_RE.search(sent[:m.start()]):
+                return True
+    return False
+
+
+def wrote(tr) -> bool:
+    """Did the trace hold a successful write tool call?"""
+    return any(isinstance(t, dict) and t.get("type") == "tool_call" and not t.get("is_error")
+               and agent.is_write_tool(t.get("tool") or "") for t in tr or [])
+
+
 class MemorySystem:
     def __init__(self) -> None:
         self.latest_ts: str | None = None   # "now" = timestamp of the latest message
@@ -253,9 +278,8 @@ class MemorySystem:
     def answer(self, question: str) -> dict:
         """Memory phase 1: BM25 over the raw lines -> ONE prompt (<= 3,600 est. tokens) -> ONE model call. Never raises."""
         q = question if isinstance(question, str) else str(question or "")
-        q0 = q
-        q = safety.redact(q)                        # the prompt/trace never hold a scrub term: its spans become [withheld]
-        touched = q != q0                           # the question itself named deleted material
+        touched = safety.hits(q)                    # the question itself named deleted material (it is NOT redacted:
+        #                                             the user's own words stay readable; logs are redacted on write)
         tr: list[dict] = []
         try:
             res = self._answer(q, tr, touched)
@@ -356,7 +380,7 @@ class MemorySystem:
         answer, used, dropped, mode = rawstore.parse_reply(reply, set(all_ids))
         if not answer:
             answer, used, mode = "I don't know.", [], "empty_answer"
-        elif not used and not rawstore._ABSTAIN.search(answer) and safety.MARK not in q:
+        elif not used and not rawstore._ABSTAIN.search(answer) and not touched:
             # The model answered but cited nothing (or the formatting failed): the two best packed lines are the evidence
             # (best-ranked raw lines first, else the first STATE/APP ids shown).
             used = (list(dict.fromkeys(ln.msg_id for _, ln, _ in sorted(chosen, key=lambda x: x[0]))) or sa_ids)[:2]
@@ -389,7 +413,7 @@ class MemorySystem:
     @_traced("act", lambda request, world=None: {"request": request, **(world or {})})
     def act(self, request: str, world: dict) -> dict:
         """ReAct loop over the world's tools."""
-        request = safety.redact(request)           # the prompt never holds a scrub term (spans become [withheld])
+        request = request if isinstance(request, str) else str(request or "")   # not redacted: the user's own words
         now_ts = self.latest_ts or self.store.latest_ts()
         client = safety.SafeClient(WorldClient((world or {}).get("mcp_url"), (world or {}).get("tools_url")), now_ts=now_ts,
                                    request=request)
@@ -410,9 +434,20 @@ class MemorySystem:
         except Exception:
             traceback.print_exc()
             user = user_turn("Request", request, now_ts)
-        out = agent.run_agent("act", request, ACT_SYSTEM, user, client=client, tools=tools,
-                              budget=budgets.Budget.for_kind("act"),
+        budget = budgets.Budget.for_kind("act")
+        out = agent.run_agent("act", request, ACT_SYSTEM, user, client=client, tools=tools, budget=budget,
                               meta={"tool_mode": client.mode, "n_tools": len(tools)})
+        try:                                       # the reply claims a write that never ran: ONE more run, same budget
+            if (claims_write(out.get("reply")) and not wrote(out.get("trace")) and not client.draft_only
+                    and budget.max_calls - budget.calls >= ACT_RETRY_MIN_CALLS):
+                trace.emit("act_retry", reason="reply claimed a write, no write tool ran")
+                out2 = agent.run_agent("act", request, ACT_SYSTEM, user + "\n" + ACT_RETRY_NOTE, client=client, tools=tools,
+                                       budget=budget, meta={"tool_mode": client.mode, "n_tools": len(tools), "retry": True})
+                out2["trace"] = (list(out.get("trace") or []) + [{"type": "note", "note": "retry: reply claimed a write "
+                                 "but no write tool was called"}] + list(out2.get("trace") or []))
+                out = out2
+        except Exception:
+            traceback.print_exc()
         reply = out["reply"]
         try:
             reply = client.clean_reply(reply)      # sentences carrying the payload of a removed instruction are dropped

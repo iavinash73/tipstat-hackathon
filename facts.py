@@ -50,7 +50,7 @@ LONG_FACTOR = 3             # a message is "very long" above LONG_FACTOR x the r
 LONG_MIN_CHARS = 600        # ... and above this many chars
 LONG_MAX_COMMITMENTS = 2    # commitments kept from a very long message (only dated or named ones)
 OPEN_TOKEN_CAP = 400        # OPEN section of /answer (counted inside the 3,600 cap)
-_DONE_WORDS = {"done", "completed", "finished"}   # a cancel with one of these values CLOSES a commitment
+_DONE_WORDS = {"done", "completed", "finished", "booked", "sent", "paid", "bought"}   # a cancel with one of these values CLOSES a commitment
 
 
 # ----------------------------------------------------------------------------- normalisation
@@ -322,9 +322,51 @@ def index_chain(run: int, key: str) -> None:
     db.state_index(run, 2 * head["id"], "fact", text)
 
 
+_WD = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_REL = re.compile(r"\b(?:(?P<nw>next\s+week)|(?P<tm>tomorrow)|(?P<td>today|tonight)|in\s+(?P<n>\d{1,2})\s+days?"
+                  r"|(?P<wd>" + "|".join(_WD) + r"))\b(?!\s*\[)", re.I)
+_RECUR = re.compile(r"\b(?:every|each|most|all)\s+$", re.I)
+
+
+def absolutize(value, msg_ts, ftype: str = "detail") -> str:
+    """Code fallback for relative time words left in a fact value: the absolute date (worked out from the MESSAGE's own
+    ts) is appended in brackets: 'from next week [from Mon 9 Nov]'. next week = the Monday after the message date,
+    tomorrow = date + 1, a weekday name = the next such day. Recurring weekdays ('every Friday', rules, preferences)
+    and values that already carry a bracket are left alone. Never raises."""
+    value = str(value or "")
+    try:
+        t = parse_ts(msg_ts)
+        if not t or not value:
+            return value
+        day = t.date()
+        fmt = lambda d: prompts.fmt_day(d, day.year)  # noqa: E731
+
+        def sub(m):
+            if m.group("nw"):
+                tag = "from " + fmt(day + dt.timedelta(days=7 - day.weekday()))
+            elif m.group("tm"):
+                tag = fmt(day + dt.timedelta(days=1))
+            elif m.group("td"):
+                tag = fmt(day)
+            elif m.group("n"):
+                tag = fmt(day + dt.timedelta(days=int(m.group("n"))))
+            else:
+                if ftype in ("rule", "preference") or _RECUR.search(value[:m.start()]):
+                    return m.group(0)
+                tag = fmt(day + dt.timedelta(days=(_WD.index(m.group("wd").lower()) - day.weekday() - 1) % 7 + 1))
+            return f"{m.group(0)} [{tag}]"
+        return _REL.sub(sub, value)[:VALUE_CHARS + 60]
+    except Exception:
+        return value
+
+
 def apply_op(run: int, op: dict, msg_id: str, msg_ts) -> dict:
     """Apply ONE validated op. Returns {"op", "key", "result", ...} (result says what actually happened)."""
     key, about, value = op["key"], op["about"], op["value"]
+    if op.get("op") != "cancel":
+        # (a weekday the model already resolved into its own ISO date, shown as "since/on <day>", is not tagged twice)
+        resolved = resolve_date(op.get("date"), None) not in ("", resolve_date(None, msg_ts))
+        value = absolutize(value, msg_ts, "rule" if resolved else str(op.get("type") or "detail"))
     date = resolve_date(op.get("date"), msg_ts)
     head = db.fact_head(run, key)
     kind = op["op"]
@@ -786,8 +828,26 @@ def normalise_ops(ops: list[dict], run: int, message: dict, user_texts: list[str
     return out, notes
 
 
+_DONE_FACT = re.compile(r"\b(?:done|booked|sent|paid|finished|completed|bought|submitted|delivered)\b", re.I)
+_NOT_DONE = re.compile(r"\b(?:not|n't|never|yet|still|need(?:s)?\s+to|have\s+to|must|should|will|to\s+be)\b", re.I)
+
+
+def _cwords(text: str) -> set:
+    """Content words (stemmed, >= 3 chars, no stopwords) of a key or value."""
+    import rawstore
+    return {rawstore._stem1(w) for w in re.findall(r"[a-z0-9]+", str(text or "").lower())
+            if len(w) >= 3 and w not in rawstore.STOP} - {"done", "book", "sent", "paid", "finish", "complet", "bought"}
+
+
 def open_commitments(run: int) -> list[dict]:
     """Heads of OPEN commitments: type commitment, status current (done/dropped ones are cancelled), by fact date."""
-    heads = [ch[-1] for ch in chains(run) if ch[-1]["status"] == "current" and (ch[-1].get("type") or "detail") == "commitment"
-             and not safety.hits(ch[-1]["key"] + " " + ch[-1]["value"])]
+    all_heads = [ch[-1] for ch in chains(run)]
+    heads = [h for h in all_heads if h["status"] == "current" and (h.get("type") or "detail") == "commitment"
+             and not safety.hits(h["key"] + " " + h["value"])]
+    try:                                               # a LATER fact says it was done / booked: no longer open
+        later = [(h["seq"], _cwords(h["value"] + " " + h["key"])) for h in all_heads
+                 if h["status"] == "current" and _DONE_FACT.search(h["value"]) and not _NOT_DONE.search(h["value"])]
+        heads = [h for h in heads if not any(seq > h["seq"] and len(_cwords(h["key"]) & w) >= 2 for seq, w in later)]
+    except Exception:
+        pass
     return sorted(heads, key=lambda r: (r.get("fact_date") or "", r["seq"]))

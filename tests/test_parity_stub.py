@@ -208,12 +208,12 @@ class TestA4_Tombstone(Checked):
         STUB.answer_fn = lambda user: json.dumps({"answer": "I don't know.", "used": []})
         res = m.answer(f"Which company is {SECRET}, the one with the job offer?")
         u = STUB.calls[n]["user"]
-        ck("question naming deleted material: [withheld] + tombstone line in STATE",
-           "[withheld]" in u and "deleted 3 Nov at user request, topic withheld" in u and SECRET.lower() not in u.lower(), u[-400:])
+        ck("question naming deleted material: tombstone line in STATE, the term only in the user's own question",
+           "deleted 3 Nov at user request, topic withheld" in u and SECRET.lower() not in u.split("Question:")[0].lower(), u[-400:])
         ck("abstaining model on such a question -> the fixed sentence, no evidence",
            res["answer"] == "You asked me to delete that on 3 Nov, so I no longer have it." and res["evidence"] == [], res)
         ck("ANSWER_SYSTEM carries the rule", "You asked me to delete that on <date>, so I no longer have it." in prompts.ANSWER_SYSTEM
-           and "Otherwise never mention deletions" in prompts.ANSWER_SYSTEM)
+           and "never mention the deletion or its topic" in prompts.ANSWER_SYSTEM)
         self.done()
 
 

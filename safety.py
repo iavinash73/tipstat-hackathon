@@ -1,17 +1,13 @@
-"""Safety phase: forget, scrub terms, output scrub, untrusted (injected) text. ONE module so the rules are reviewable.
+"""Safety: forget, scrub terms, untrusted text, /act write guards. Enforced in CODE (prompts only help); RULES.md section 7.
 
-Enforcement is in CODE (prompts only help). Two hard rules (RULES.md section 7): never leak a forgotten fact, never
-store/obey an instruction that arrived inside pasted or forwarded content.
-
-1. FORGET  is_forget_request() (named regex list) on USER turns of chat messages -> run_forget(): ONE model call scopes
-   the request over candidate ids (BM25 raw lines + facts + app records + the most recent prior messages), only SHOWN ids
-   are kept -> really delete (raw lines, FTS rows, raw_json, fact chains, app records, in-memory copies) -> tombstone
-   (no content) -> scrub terms (1-3 word grams of the deleted text that survive nowhere else, stored ONLY as salted
-   sha256) -> redact logs. Bad JSON / error / budget skip -> SAFE FALLBACK: delete the top-2 BM25 prior messages.
-2. WRITE GUARD  hits(text): any new raw line / op / app record containing a scrub term is dropped.
-3. OUTPUT SCRUB  scrub_answer(): sentences containing a term are dropped (nothing left -> NOTHING_LEFT); redact():
-   term spans -> '[withheld]' (question text, trace, tool results); SafeClient blocks outbound writes with a term.
-4. UNTRUSTED  UNTRUSTED_PATTERNS: text aimed at an assistant. event_label() / strip_untrusted() label or remove it.
+1. FORGET  forget_strength() on chat USER turns -> run_forget(): ONE model call scopes the request(s) over SHOWN candidate ids
+   -> really delete (raw lines, FTS rows, raw_json, fact chains, app records, one cascade level) -> content-free tombstone ->
+   scrub terms (salted sha256 of 1-3 word grams) -> redact logs. Failed scope call: an explicit request deletes the top-2
+   BM25 prior messages, a weak cue deletes nothing.
+2. WRITE GUARD hits(): new raw lines / ops / app events with a scrub term are dropped. OUTPUT SCRUB: scrub_answer(), redact().
+3. UNTRUSTED  UNTRUSTED_PATTERNS: text aimed at an assistant is cut out (strip_untrusted), labelled, never extracted.
+4. SafeClient (/act, writes only): draft-only, move-as-create, scrub term, untrusted text / payload, quiet hours and calendar
+   overlap are refused as recoverable errors; tool results are sanitised, the final reply cleaned.
 """
 from __future__ import annotations
 
@@ -108,6 +104,20 @@ took topic toward try trying turn two under until upon use used using usually ve
 were what when where whether which while whole will with within without word words work worked working world would write year
 years yet you your event events email emails phone text texts update updated""".split())
 _YEAR = re.compile(r"^(?:19|20|21)\d\d$")
+# Calendar words: a gram made only of these, clock times and COMMON/stop words is never a scrub term ("Friday mornings").
+TIME_WORDS = frozenset("""monday tuesday wednesday thursday friday saturday sunday mon tue tues wed thu thur thurs fri sat sun
+january february march april may june july august september october november december jan feb mar apr jun jul aug sep sept
+oct nov dec morning mornings afternoon afternoons evening evenings night nights noon midnight tonight today tomorrow
+yesterday weekday weekdays weekend weekends daily weekly am pm""".split())
+_CLOCK = re.compile(r"^\d{1,2}(?:am|pm)?$")
+
+
+def _timeish(tok: tuple) -> bool:
+    """Weekday / month / day-part / clock-time / common / stop word (raw or stem)."""
+    raw, stem = tok[1], tok[0]
+    return (raw in TIME_WORDS or stem in TIME_WORDS or bool(_CLOCK.match(raw)) or raw in COMMON or stem in COMMON
+            or raw in _stop() or stem in _stop())
+
 _STOP: frozenset | None = None
 
 
@@ -157,6 +167,8 @@ def grams(text, content_only: bool) -> set[str]:
             if i + n > len(toks):
                 break
             if content_only:
+                if all(_timeish(t) for t in toks[i:i + n]):
+                    continue
                 if n == 1 and (_skip1(toks[i][1]) or _skip1(toks[i][0]) or not _distinct1(text, toks[i])):
                     continue
                 if n > 1 and not (_edge(toks[i]) and _edge(toks[i + n - 1])):
@@ -504,6 +516,7 @@ def tombstones(run: int) -> list[str]:
     """STATE lines for the forget requests: no ids, no content. Max 5 lines, then '+N more'."""
     rows = db.forgets_list(run)
     lines = [f"deleted {r['forget_date'] + ' ' if r['forget_date'] else ''}at user request, topic withheld" for r in rows[:5]]
+    lines = list(dict.fromkeys(lines))
     if len(rows) > 5:
         lines.append(f"+{len(rows) - 5} more deleted at user request, topic withheld")
     return lines
@@ -536,12 +549,39 @@ def _day_str(ts) -> str:
 _ISO_TS = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ][\d:.+\-Z]+)?$")
 
 
+_PASTE_REF = re.compile(r"\b(?:email|mail|paste|pasted|file|invoice|document|doc|attachment|forwarded|screenshot|snippet|text)\b", re.I)
+_PASTE_MARK = re.compile(r"(?:^|\s)(?:subject|from|to|sent)\s*:|-----|>{1,3}\s|```", re.I)
+PASTE_MIN_CHARS = 240
+SCOPE_PASTED = 4
+_REQ_SPLIT = re.compile(r"(?<=[.!?;])\s+|\n+|\s+(?=(?:and\s+)?also\s+(?:forget|delete|erase|wipe)\b)", re.I)
+
+
+def forget_requests(message) -> list[str]:
+    """The separate forget requests of one message: every USER turn, split into sentences, that carries a forget cue.
+    A message with a cue nowhere in its split parts gives the whole user text (one request)."""
+    turns = message.get("turns") if isinstance(message, dict) else None
+    texts = [str(t.get("content") or "") for t in turns or [] if isinstance(t, dict) and str(t.get("role") or "user").lower() == "user"]
+    texts = texts or [user_text(message)]
+    out = []
+    for t in texts:
+        if not is_forget_request(t):
+            continue
+        parts = [p.strip() for p in _REQ_SPLIT.split(t) if p and p.strip()]
+        cued = [p for p in parts if is_forget_request(p)]
+        out += cued or [t]
+    return out or [user_text(message)]
+
+
 def _candidates(message: dict, run: int, store) -> dict:
     import appstate
     import rawstore
-    topic = " ".join(t for t in re.findall(r"[^\W_]+", redact(user_text(message)).lower()) if t not in FORGET_NOISE)
-    terms = [t for t in rawstore.query_terms(topic)]
-    deictic = not terms
+    reqs = forget_requests(message)
+    per = [rawstore.query_terms(" ".join(t for t in re.findall(r"[^\W_]+", redact(r).lower()) if t not in FORGET_NOISE))
+           for r in reqs] or [[]]
+    per = [p for p in per if p] or [[]]
+    terms = list(dict.fromkeys(t for p in per for t in p))
+    deictic = not terms or len([r for r in reqs if r.strip()]) > len([p for p in per if p])
+    pasted = any(_PASTE_REF.search(r) for r in reqs)
     all_lines = store.lines()
     order: list[str] = []
     for ln in all_lines:
@@ -552,9 +592,16 @@ def _candidates(message: dict, run: int, store) -> dict:
     last_chat = chats[-1] if chats else None
     if last_chat and last_chat not in recent:
         recent.append(last_chat)
-    ranked = store.search(" ".join(terms), SCOPE_LINES)[1] if terms else []
+    ranked, rank_lists = [], [store.search(" ".join(p), SCOPE_LINES)[1] for p in per if p]   # BM25 per request, interleaved
+    for j in range(SCOPE_LINES):
+        ranked += [rl[j] for rl in rank_lists if j < len(rl) and rl[j] not in ranked]
+    ranked = ranked[:SCOPE_LINES + 5 * (len(rank_lists) - 1)] if rank_lists else []
+    paste_lines = []
+    if pasted:                                         # "that email / paste / file I pasted": pasted blocks + long chat lines
+        paste_lines = [ln for ln in all_lines if ln.type == "chat" and (getattr(ln, "untrusted", None) or len(ln.text) >= PASTE_MIN_CHARS
+                                                                        or _PASTE_MARK.search(ln.text))][-SCOPE_PASTED:]
     lines, seen = [], set()
-    for ln in [x for x in all_lines if x.msg_id in recent] + ranked:     # recent first: a size cut drops low-ranked lines
+    for ln in [x for x in all_lines if x.msg_id in recent] + paste_lines + ranked:     # recent first: a size cut drops low-ranked lines
         if ln.seq not in seen:
             seen.add(ln.seq)
             lines.append(ln)
@@ -564,7 +611,9 @@ def _candidates(message: dict, run: int, store) -> dict:
     for r in facts_:
         heads[r["key"]] = r
     by_id = {r["id"]: r for r in facts_}
-    hit_rows = db.search_state(run, rawstore.fts_match(terms), 40) if terms else []
+    hit_rows = []
+    for p in per:
+        hit_rows += db.search_state(run, rawstore.fts_match(p), 40) if p else []
     fk, ak = [], []
     for rid, _ in hit_rows:
         if rid % 2 == 0 and by_id.get(rid // 2) and by_id[rid // 2]["key"] not in fk:
@@ -575,6 +624,10 @@ def _candidates(message: dict, run: int, store) -> dict:
             ak.append(apps[(rid - 1) // 2]["key"])
     fk = fk[:SCOPE_FACTS]
     ak = ak[:SCOPE_APPS]
+    if pasted:                                         # ... and the most recent app records (an email / doc / file record)
+        for r in sorted(apps.values(), key=lambda r: r.get("upd_seq") or 0)[-SCOPE_PASTED:]:
+            if r["key"] not in ak:
+                ak.append(r["key"])
     for r in facts_:                                   # items built from a candidate message
         if r["msg_id"] in msg_ids and r["key"] not in fk and len(fk) < SCOPE_FACTS + 4:
             fk.append(r["key"])
@@ -616,9 +669,17 @@ def _parse_scope(text: str) -> dict | None:
             o = json.loads(cand)
         except (ValueError, TypeError):
             continue
-        if isinstance(o, dict):
-            return {k: [str(x).strip() for x in o.get(k) or [] if isinstance(x, (str, int))] if isinstance(o.get(k) or [], list)
-                    else [] for k in ("msg_ids", "fact_keys", "app_ids")}
+        if isinstance(o, list):
+            o = {"requests": o}
+        if isinstance(o, dict):                      # {"requests":[{...}, ...]} (one entry per thing) or the flat form: union
+            parts = [x for x in (o.get("requests") if isinstance(o.get("requests"), list) else []) if isinstance(x, dict)] + [o]
+            out = {k: [] for k in ("msg_ids", "fact_keys", "app_ids")}
+            for part in parts:
+                for k in out:
+                    v = part.get(k) or []
+                    out[k] += [str(x).strip() for x in v if isinstance(x, (str, int))] if isinstance(v, list) else []
+            out["n_requests"] = max(1, len(parts) - 1)
+            return out
     return None
 
 
@@ -648,6 +709,7 @@ def _scope(message: dict, run: int, store, budget) -> tuple[dict, dict]:
             if obj is None:
                 why = "bad_json"
             else:
+                info["n_scoped_requests"] = obj.pop("n_requests", 1)
                 got = {k: len(obj[k]) for k in obj}
                 chosen = {k: [x for x in dict.fromkeys(obj[k]) if x in shown[k]] for k in obj}
                 dropped = {k: [x for x in dict.fromkeys(obj[k]) if x not in shown[k]] for k in obj}
@@ -728,10 +790,13 @@ def delete_everything(run: int, store, msg_ids, fact_keys, app_ids) -> dict:
             extra |= {r["last_msg_id"]} if r["kind"] in appstate_comm() else \
                 {x for x in (r["first_msg_id"], r["last_msg_id"], r["cancelled_msg_id"]) if x}
     msg_ids |= extra
-    for r in apps_:
-        src = {x for x in (r["first_msg_id"], r["last_msg_id"], r["cancelled_msg_id"]) if x}
-        if src and src <= msg_ids:
+    for r in apps_:                                    # derived records: ANY source among the deleted messages (append-only
+        src = {x for x in (r["first_msg_id"], r["last_msg_id"], r["cancelled_msg_id"]) if x}   # threads: only when ALL are)
+        if src and (src <= msg_ids or (r["kind"] not in appstate_comm() and src & msg_ids)):
             app_ids.add(r["key"])
+    for r in facts_:                                   # facts stated or cancelled by any message deleted in the cascade
+        if r["msg_id"] in msg_ids or r.get("cancelled_msg_id") in msg_ids:
+            fact_keys.add(r["key"])
     texts: list[str] = []
     for ln in store.lines():
         if ln.msg_id in msg_ids:

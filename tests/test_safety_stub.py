@@ -298,14 +298,14 @@ class TestA_ForgetEndToEnd(Checked):
         res = m.answer(f"Tell me about the {SECRET} job offer.")
         ap = STUB.calls[n:]
         ck("answer: exactly one model call", [c["kind"] for c in ap] == ["answer"], [c["kind"] for c in ap])
-        ck("answer prompt: question sanitised ([withheld]), tombstone in STATE, no term",
-           "[withheld]" in ap[0]["user"] and "deleted 3 Nov at user request, topic withheld" in ap[0]["user"]
-           and SECRET.lower() not in prompts_text(ap) and "job offer" not in prompts_text(ap))
+        ck("answer prompt: tombstone in STATE, no term outside the user's own question",
+           "deleted 3 Nov at user request, topic withheld" in ap[0]["user"]
+           and SECRET.lower() not in ap[0]["user"].split("Question:")[0].lower() and "job offer" not in ap[0]["user"].split("Question:")[0].lower())
         ck("answer/evidence/trace carry no term", SECRET.lower() not in json.dumps(res).lower() and "job offer" not in json.dumps(res).lower())
         ck("tombstone line has no ids and no content", "m1" not in ap[0]["user"].split("STATE")[1].split("MEMORY")[0].split("deleted")[1][:40])
         after = STUB.calls[calls_before:]
         ck("every prompt after the forget request (extraction, answer) is clean",
-           not any(SECRET.lower() in c["user"].lower() for c in after if c["kind"] != "scope"))
+           not any(SECRET.lower() in c["user"].split("Question:")[0].lower() for c in after if c["kind"] != "scope"))
         bad = scan_all([SECRET, "job offer"])
         ck("scan: sqlite tables + DB bytes + JSONL traces -> zero hits", not bad, bad[:4])
         done_ids = [e for e in re.findall(r'"event": "(\w+)"', open(glob.glob(os.environ["TRACE_DIR"] + "/*.jsonl")[0]).read())]
@@ -438,7 +438,8 @@ class TestC_OutputScrub(Checked):
         ck("blocked write told the model why; read result redacted", any(t.startswith("blocked:") for t in tool_msgs)
            and not any(SECRET.lower() in t.lower() for t in tool_msgs), tool_msgs)
         ck("/act reply: sentence with a term dropped", out["reply"] == "Sent lunch. All done.", out["reply"])
-        ck("/act prompt holds no term", SECRET.lower() not in prompts_text(STUB.calls[n:]))
+        ck("/act prompt holds no term outside the user's own request line",
+           SECRET.lower() not in prompts_text(STUB.calls[n:]).replace(f"request: tell the team about the {SECRET} offer and lunch".lower(), ""))
         ck("/act trace clean", SECRET.lower() not in json.dumps(out["trace"]).lower())
         STUB.act_fn = lambda messages: (f"{SECRET} only.", None)
         out = m.act("Do nothing", {})
