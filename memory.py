@@ -23,8 +23,10 @@ import urllib.error
 import urllib.request
 
 import agent
+import appstate
 import budgets
 import db
+import facts
 import rawstore
 import trace
 from prompts import ACT_SYSTEM, ANSWER_SYSTEM, user_turn
@@ -182,12 +184,14 @@ class MemorySystem:
         self.store.clear()                   # the new run has no lines in SQLite either: nothing old is retrievable
         try:
             db.purge_raw_lines(run)          # old runs' index rows go too (logs stay): no stale lines, clean BM25 stats
+            db.purge_state(run)              # phase 2: old runs' facts / app records / STATE index go too
         except Exception:
             traceback.print_exc()
 
     @_traced("message", lambda message: {"message": message})
     def add_message(self, message: dict) -> None:
-        """Memory phase 1: store the raw message verbatim + index its lines (SQLite + cache). No LLM call."""
+        """Phase 1: store the raw message verbatim + index its lines. Phase 2: app events -> keyed records (no model call);
+        chat -> one extraction call (facts.py)."""
         db.add_message_row(message)
         if isinstance(message, dict) and message.get("ts"):
             self.latest_ts = message["ts"]
@@ -195,11 +199,20 @@ class MemorySystem:
             self.store.add(message)
         except Exception:                    # an indexing failure must not stop NOW from advancing; /answer survives it
             traceback.print_exc()
-        # One Budget per /message request (<=2 calls, 10k tokens, shared by ALL model calls made here). No model
-        # call is made today; the future memory layer must route every call through it (see agent.guarded_call).
-        budget = budgets.Budget.for_kind("message")  # noqa: F841
-        # TODO(memory layer): extract/update/forget memory from `message` here (<=2 model calls, 10k tokens):
-        #   agent.guarded_call(budget, messages, ...) checks/fits/charges the budget before every call.
+        # Memory phase 2: app events -> keyed records (no model call); chat -> ONE model call extracting fact ops.
+        # Neither may fail the request: the raw line is already stored and searchable.
+        try:
+            run = db.current_run()
+            if isinstance(message, dict) and message.get("type") != "chat" and "op" in message:
+                info = appstate.apply(run, message)
+                if info:
+                    trace.emit("app_record", **info)
+            elif isinstance(message, dict) and (message.get("type") == "chat" or isinstance(message.get("turns"), list)):
+                facts.extract_and_apply(message, run)       # one budgets.Budget('message') call, traced, never raises
+        except Exception as e:
+            traceback.print_exc()
+            trace.emit("phase2_error", msg_id=(message or {}).get("id") if isinstance(message, dict) else None,
+                       error=f"{type(e).__name__}: {e}"[:300])
 
     @_traced("answer", lambda question: {"question": question})
     def answer(self, question: str) -> dict:
@@ -223,22 +236,34 @@ class MemorySystem:
                        "error": f"{type(e).__name__}: {e}"[:200]})
             tr.append({"type": "result", "abstained": True, "note": "retrieval failed, no model call made"})
             return {"answer": "I don't know.", "evidence": [], "trace": tr}
-        packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM)
+        try:
+            state_items, sinfo = rawstore.select_state(q, now_ts)
+        except Exception as e:                                        # STATE/APP are a bonus: raw lines still answer
+            traceback.print_exc()
+            state_items, sinfo = [], {"error": f"{type(e).__name__}: {e}"[:200]}
+        packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM, state_items=state_items)
+        st_ch, ap_ch = packed["state_chosen"], packed["app_chosen"]
+        tr.append({"type": "state", "n_state_lines": len(st_ch), "n_app_lines": len(ap_ch),
+                   "state_tokens": packed["state_tokens"], "state_cap": int(rawstore.PROMPT_CAP * rawstore.STATE_APP_SHARE),
+                   "state_ids": sorted({i for x in st_ch for i in x.ids}), "app_ids": sorted({i for x in ap_ch for i in x.ids}),
+                   "state_keys": [x.ref for x in st_ch], "app_keys": [x.ref for x in ap_ch], **sinfo})
         chosen = packed["chosen"]                                     # [(rank, Line, rendered)] chronological
         ids = list(dict.fromkeys(ln.msg_id for _, ln, _ in chosen))
+        sa_ids = list(dict.fromkeys(i for x in st_ch + ap_ch for i in x.ids))      # ids shown in STATE/APP lines
+        all_ids = list(dict.fromkeys(ids + sa_ids))
         tr.append({"type": "retrieval", "query_terms": terms, "candidates": len(ranked), "now": now_ts})
-        tr.append({"type": "pack", "packed_ids": ids, "n_lines": len(chosen), "est_prompt_tokens": packed["est_tokens"],
+        tr.append({"type": "pack", "packed_ids": ids, "state_app_ids": sa_ids, "n_lines": len(chosen), "est_prompt_tokens": packed["est_tokens"],
                    "cap": rawstore.PROMPT_CAP, "capped": packed["capped"], "truncated_lines": packed["truncated"],
                    "skipped_lines": packed["skipped"]})
-        trace.emit("retrieval", question=q, query_terms=terms, candidates=len(ranked), packed_ids=ids,
-                   est_prompt_tokens=packed["est_tokens"], capped=packed["capped"], prompt=packed["user"])
+        trace.emit("retrieval", question=q, query_terms=terms, candidates=len(ranked), packed_ids=ids, state_app_ids=sa_ids,
+                   n_state=len(st_ch), n_app=len(ap_ch), est_prompt_tokens=packed["est_tokens"], capped=packed["capped"], prompt=packed["user"])
 
         budget = budgets.Budget.for_kind("answer")
         budget.max_calls = 1                          # stricter than the 2 allowed: exactly ONE model call, no nudge
         out = agent.run_agent("answer", q, ANSWER_SYSTEM, packed["user"], client=None, tools=None, budget=budget,
                               max_tokens=400, temperature=0.0,
-                              meta={"memory": "raw_bm25", "candidates": len(ranked), "packed_ids": ids,
-                                    "est_prompt_tokens": packed["est_tokens"], "capped": packed["capped"]})
+                              meta={"memory": "state+app+raw_bm25", "candidates": len(ranked), "packed_ids": all_ids,
+                                    "n_state": len(st_ch), "n_app": len(ap_ch), "est_prompt_tokens": packed["est_tokens"], "capped": packed["capped"]})
         usage = self._llm_usage(out.get("session_id"))
         tr.append({"type": "model_call", "status": out["status"], "calls": out["model_calls"],
                    "est_input_tokens": out["budget"]["input_tokens_charged"], **usage})
@@ -248,7 +273,7 @@ class MemorySystem:
             tr.append({"type": "result", "abstained": True, "note": f"model call unusable ({out['status']})"})
             return {"answer": "I don't know.", "evidence": [], "trace": tr}
 
-        answer, used, dropped, mode = rawstore.parse_reply(reply, set(ids))
+        answer, used, dropped, mode = rawstore.parse_reply(reply, set(all_ids))
         if not answer:
             answer, used, mode = "I don't know.", [], "empty_answer"
         elif mode != "json" and not used and not rawstore._ABSTAIN.search(answer):
@@ -258,8 +283,12 @@ class MemorySystem:
         best = {}                                     # msg id -> best-ranked packed line of that message
         for rank, ln, _ in sorted(chosen, key=lambda x: -x[0]):
             best[ln.msg_id] = ln
-        evidence = [{"message_id": i, "text": f"{best[i].label}: {rawstore.snippet(best[i].text, terms)}"}
-                    for i in used if i in best]
+        sa_line = {}                                  # msg id -> first STATE/APP line that shows it
+        for x in st_ch + ap_ch:
+            for i in x.ids:
+                sa_line.setdefault(i, x.line)
+        evidence = [{"message_id": i, "text": f"{best[i].label}: {rawstore.snippet(best[i].text, terms)}"} if i in best
+                    else {"message_id": i, "text": sa_line[i]} for i in used if i in best or i in sa_line]
         tr.append({"type": "result", "abstained": not evidence, "used": [e["message_id"] for e in evidence],
                    "dropped_ids": dropped, "parse": mode})
         return {"answer": answer, "evidence": evidence, "trace": tr}

@@ -14,8 +14,10 @@ import re
 import threading
 from dataclasses import dataclass
 
+import appstate
 import budgets
 import db
+import facts
 import prompts
 from prompts import fmt_day, parse_ts
 
@@ -25,6 +27,11 @@ LINE_CHARS = 500         # one line is cut here (a pasted email cannot eat the c
 EVIDENCE_CHARS = 200
 QUESTION_CHARS = 1000
 MAX_TERMS = 24
+STATE_APP_SHARE = 0.40   # at most this share of PROMPT_CAP goes to STATE + APP lines; the rest is raw MEMORY lines
+STATE_LINE_CHARS = 420   # one STATE/APP line is cut here
+STATE_K = 60             # BM25 candidates among STATE/APP texts
+RECENT_FACTS = 3         # most recently touched facts added when there is room (after the BM25 hits)
+RECENT_APP = 3           # same for app records (communication records excluded: raw lines already cover them)
 
 STOP = frozenset("""a about above after again all also am an and any are as at be because been before being below between both
 but by can could did do does doing down during each few for from further had has have having he her here hers him his
@@ -265,35 +272,94 @@ def render_line(ln: Line, now: dt.datetime | None, chars: int = LINE_CHARS) -> t
     return f"{ln.msg_id}{when} {ln.label}: {annotate_dates(text, nd, day)}", cut
 
 
-def compose_user(header: str, rendered: list[str], question: str) -> str:
-    mem = ("Memory lines (oldest to newest):\n" + "\n".join(rendered)) if rendered else "Memory lines: none found."
-    return "\n".join(([header] if header else []) + [mem, f"Question: {question}"])
+@dataclass
+class StateItem:
+    kind: str            # fact | app
+    ref: str             # fact key / app record key
+    line: str            # compact rendered line (what the model sees; also the evidence text)
+    ids: list            # real message ids that appear in the line
+    rowid: int           # state_fts rowid
+    recent: int          # recency rank key (higher = touched later)
+    comm: bool = False   # communication record (never used as recency filler)
 
 
-def pack(question: str, ranked: list[Line], now_ts: str | None, system: str, cap: int = PROMPT_CAP) -> dict:
-    """Fill the prompt with ranked lines until the estimated tokens (budgets.py counter: system + user) hit `cap`.
+def select_state(question: str, now_ts: str | None) -> tuple[list[StateItem], dict]:
+    """STATE/APP candidates for the question, best first: BM25 hits over their text (key, value, about / cur+prev text),
+    then the most recently touched facts / non-communication app records. Raises sqlite3.Error only from the search."""
+    run = db.current_run()
+    now = parse_ts(now_ts)
+    ry = now.year if now else dt.date.today().year
+    items: dict[int, StateItem] = {}
+    for ch in facts.chains(run):
+        head = ch[-1]
+        text, ids = facts.line(ch, ry)
+        items[2 * head["id"]] = StateItem("fact", head["key"], text[:STATE_LINE_CHARS], ids, 2 * head["id"], head["seq"])
+    for r in appstate.records(run):
+        text, ids = appstate.line(r)
+        items[2 * r["id"] + 1] = StateItem("app", r["key"], text[:STATE_LINE_CHARS], ids, 2 * r["id"] + 1,
+                                           r["upd_seq"] or 0, r["kind"] in appstate.COMM_KINDS)
+    terms = query_terms(question)
+    hits = [rid for rid, _ in db.search_state(run, fts_match(terms), STATE_K)] if terms else []
+    order = [items[h] for h in hits if h in items]
+    seen = {i.rowid for i in order}
+    rf = [i for i in sorted(items.values(), key=lambda i: -i.recent) if i.kind == "fact" and i.rowid not in seen][:RECENT_FACTS]
+    ra = [i for i in sorted(items.values(), key=lambda i: -i.recent)
+          if i.kind == "app" and not i.comm and i.rowid not in seen][:RECENT_APP]
+    order += sorted(rf + ra, key=lambda i: -i.recent)
+    return order, {"state_total": sum(1 for i in items.values() if i.kind == "fact"),
+                   "app_total": sum(1 for i in items.values() if i.kind == "app"), "bm25_hits": len(order) - len(rf) - len(ra)}
 
-    Lines are tried best-rank first (a line that does not fit is skipped, smaller ones may still fit) and the kept
-    ones are rendered chronologically. Returns {user, chosen: [(rank, Line, rendered)] chronological, est_tokens,
-    capped, truncated, skipped}.
+
+def compose_user(header: str, rendered: list[str], question: str, state: list[str] | None = None,
+                 app: list[str] | None = None) -> str:
+    parts = [header] if header else []
+    if state:
+        parts.append("STATE (latest tracked values):\n" + "\n".join(state))
+    if app:
+        parts.append("APP (latest state of app items):\n" + "\n".join(app))
+    parts.append(("MEMORY (raw lines, oldest to newest):\n" + "\n".join(rendered)) if rendered
+                 else "MEMORY: no raw lines found.")
+    parts.append(f"Question: {question}")
+    return "\n".join(parts)
+
+
+def pack(question: str, ranked: list[Line], now_ts: str | None, system: str, cap: int = PROMPT_CAP,
+         state_items: list[StateItem] | None = None) -> dict:
+    """Fill the prompt up to the estimated-token cap (budgets.py counter: system + user).
+
+    Order: system, NOW header, STATE lines, APP lines (together at most STATE_APP_SHARE of the cap, best-ranked first,
+    a line that does not fit is skipped), then raw MEMORY lines best-rank first in whatever room is left (rendered
+    chronologically). Returns {user, chosen: [(rank, Line, rendered)], state_chosen, app_chosen (StateItems), est_tokens,
+    capped, truncated, skipped, state_tokens}.
     """
     q = _clean(question)[:QUESTION_CHARS]
     now = parse_ts(now_ts)
     header = prompts.now_header(now_ts)
     est = lambda user: budgets.chat_request_tokens(  # noqa: E731
         [{"role": "system", "content": system}, {"role": "user", "content": user}])
+    base = est(compose_user(header, [], q))
+    st: list[StateItem] = []
+    ap: list[StateItem] = []
+    for it in state_items or []:
+        trial_s, trial_a = st + ([it] if it.kind == "fact" else []), ap + ([it] if it.kind == "app" else [])
+        e = est(compose_user(header, [], q, [x.line for x in trial_s], [x.line for x in trial_a]))
+        if e - base <= int(cap * STATE_APP_SHARE) and e <= cap:
+            st, ap = trial_s, trial_a
+    sl, al = [x.line for x in st], [x.line for x in ap]
+    state_tokens = est(compose_user(header, [], q, sl, al)) - base
     chosen: list[tuple] = []
     skipped = 0
     for rank, ln in enumerate(ranked):
         r, cut = render_line(ln, now)
         trial = sorted(chosen + [(rank, ln, r, cut)], key=lambda x: x[1].seq)
-        if est(compose_user(header, [x[2] for x in trial], q)) <= cap:
+        if est(compose_user(header, [x[2] for x in trial], q, sl, al)) <= cap:
             chosen = trial
         else:
             skipped += 1
-    user = compose_user(header, [x[2] for x in chosen], q)
+    user = compose_user(header, [x[2] for x in chosen], q, sl, al)
     return {"user": user, "chosen": [(x[0], x[1], x[2]) for x in chosen], "est_tokens": est(user),
-            "capped": skipped > 0, "truncated": sum(1 for x in chosen if x[3]), "skipped": skipped}
+            "capped": skipped > 0, "truncated": sum(1 for x in chosen if x[3]), "skipped": skipped,
+            "state_chosen": st, "app_chosen": ap, "state_tokens": state_tokens}
 
 
 # ----------------------------------------------------------------------------- model reply -> answer + evidence

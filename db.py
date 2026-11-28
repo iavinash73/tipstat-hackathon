@@ -52,11 +52,24 @@ CREATE TABLE IF NOT EXISTS raw_lines(  -- memory phase 1 (rawstore.py): one comp
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, seq INTEGER, msg_id TEXT, turn_idx INTEGER, ts TEXT,
   type TEXT, source TEXT, op TEXT, role_label TEXT, text TEXT);
 CREATE INDEX IF NOT EXISTS idx_raw_lines_run ON raw_lines(run_id, seq);
+CREATE TABLE IF NOT EXISTS app_records(  -- memory phase 2 (appstate.py): one keyed record per app object, no model call
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, key TEXT, kind TEXT, status TEXT, cur_text TEXT,
+  prev_text TEXT, data_json TEXT, history_json TEXT, first_msg_id TEXT, last_msg_id TEXT, updated_ts TEXT,
+  cancelled_msg_id TEXT, upd_seq INTEGER, UNIQUE(run_id, key));
+CREATE TABLE IF NOT EXISTS facts(  -- memory phase 2 (facts.py): facts the USER stated; updates supersede, never overwrite
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, key TEXT, value TEXT, about TEXT, fact_date TEXT,
+  msg_id TEXT, status TEXT, superseded_by INTEGER, supersedes INTEGER, seq INTEGER, created_ts REAL,
+  cancelled_msg_id TEXT);
+CREATE INDEX IF NOT EXISTS idx_facts_run ON facts(run_id, key, seq);
 """
 # BM25 index over raw_lines.text: rowid = raw_lines.id (joined back for run_id/seq). Created apart from SCHEMA so a
 # SQLite build without FTS5 cannot stop the DB from opening (HAS_FTS5 then stays False).
 FTS_SCHEMA = ("CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(text, "
               "tokenize='porter unicode61 remove_diacritics 2')")
+# BM25 over the STATE/APP texts (facts chains + app records). rowid = 2*facts.id (fact chain, indexed under its head) or
+# 2*app_records.id+1 (app record): unique across runs, so replacing a row is a rowid delete + insert.
+FTS_STATE_SCHEMA = ("CREATE VIRTUAL TABLE IF NOT EXISTS state_fts USING fts5(text, run_id UNINDEXED, kind UNINDEXED, "
+                    "tokenize='porter unicode61 remove_diacritics 2')")
 HAS_FTS5 = False
 
 TABLES = ["runs", "sessions", "turns", "tool_calls", "tool_results", "messages",
@@ -86,6 +99,7 @@ def conn() -> sqlite3.Connection:
             c.executescript(SCHEMA)
             try:
                 c.execute(FTS_SCHEMA)
+                c.execute(FTS_STATE_SCHEMA)
                 HAS_FTS5 = True
             except sqlite3.Error:
                 HAS_FTS5 = False
@@ -284,6 +298,108 @@ def load_raw_lines(run_id: int) -> list:
     with _LOCK:
         return conn().execute("SELECT seq, msg_id, turn_idx, ts, type, source, op, role_label, text FROM raw_lines "
                               "WHERE run_id=? ORDER BY seq", (run_id,)).fetchall()
+
+
+# ----------------------------------------------------------------------------- phase 2: app records, facts, state index
+def _rows(sql: str, args=()) -> list[dict]:
+    with _LOCK:
+        cur = conn().execute(sql, args)
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def app_get(run_id: int, key: str) -> dict | None:
+    r = _rows("SELECT * FROM app_records WHERE run_id=? AND key=?", (run_id, key))
+    return r[0] if r else None
+
+
+def app_put(run_id: int, key: str, f: dict) -> int:
+    """Insert or update the record (run_id, key); `f` holds the other columns. Returns the row id."""
+    cols = ["kind", "status", "cur_text", "prev_text", "data_json", "history_json", "first_msg_id", "last_msg_id",
+            "updated_ts", "cancelled_msg_id", "upd_seq"]
+    with _LOCK:
+        c = conn()
+        old = c.execute("SELECT id FROM app_records WHERE run_id=? AND key=?", (run_id, key)).fetchone()
+        if old:
+            c.execute(f"UPDATE app_records SET {', '.join(k + '=?' for k in cols)} WHERE id=?",
+                      tuple(f.get(k) for k in cols) + (old[0],))
+            return old[0]
+        cur = c.execute(f"INSERT INTO app_records(run_id, key, {', '.join(cols)}) VALUES (?,?,{','.join('?' * len(cols))})",
+                        (run_id, key) + tuple(f.get(k) for k in cols))
+        return cur.lastrowid
+
+
+def app_list(run_id: int) -> list[dict]:
+    return _rows("SELECT * FROM app_records WHERE run_id=? ORDER BY upd_seq", (run_id,))
+
+
+def facts_load(run_id: int) -> list[dict]:
+    return _rows("SELECT * FROM facts WHERE run_id=? ORDER BY seq", (run_id,))
+
+
+def fact_head(run_id: int, key: str) -> dict | None:
+    r = _rows("SELECT * FROM facts WHERE run_id=? AND key=? ORDER BY seq DESC LIMIT 1", (run_id, key))
+    return r[0] if r else None
+
+
+def fact_insert(run_id: int, f: dict) -> int:
+    """Insert a fact row (seq = next in the run). Returns its id."""
+    with _LOCK:
+        c = conn()
+        seq = (c.execute("SELECT MAX(seq) FROM facts WHERE run_id=?", (run_id,)).fetchone()[0] or 0) + 1
+        cur = c.execute("INSERT INTO facts(run_id, key, value, about, fact_date, msg_id, status, superseded_by, supersedes,"
+                        " seq, created_ts, cancelled_msg_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (run_id, f["key"], f.get("value", ""), f.get("about", "self"), f.get("fact_date"), f.get("msg_id"),
+                         f.get("status", "current"), f.get("superseded_by"), f.get("supersedes"), seq, time.time(),
+                         f.get("cancelled_msg_id")))
+        return cur.lastrowid
+
+
+def fact_set(fact_id: int, **cols) -> None:
+    ok = {"status", "superseded_by", "cancelled_msg_id"}
+    sets = [k for k in cols if k in ok]
+    if sets:
+        _exec(f"UPDATE facts SET {', '.join(k + '=?' for k in sets)} WHERE id=?", tuple(cols[k] for k in sets) + (fact_id,))
+
+
+def state_index(run_id: int, rowid: int, kind: str, text: str) -> None:
+    """(Re)index one STATE/APP text under `rowid`. No-op without FTS5."""
+    if not HAS_FTS5:
+        return
+    with _LOCK:
+        c = conn()
+        c.execute("DELETE FROM state_fts WHERE rowid=?", (rowid,))
+        c.execute("INSERT INTO state_fts(rowid, text, run_id, kind) VALUES (?,?,?,?)", (rowid, text, run_id, kind))
+
+
+def state_unindex(rowid: int) -> None:
+    if HAS_FTS5:
+        _exec("DELETE FROM state_fts WHERE rowid=?", (rowid,))
+
+
+def search_state(run_id: int, match: str, limit: int) -> list:
+    """BM25 over ONE run's STATE/APP texts: [(rowid, bm25)] best first. Raises sqlite3.Error."""
+    if not HAS_FTS5:
+        return []
+    with _LOCK:
+        return conn().execute("SELECT rowid, bm25(state_fts) AS s FROM state_fts WHERE state_fts MATCH ? AND run_id = ? "
+                              "ORDER BY s LIMIT ?", (match, run_id, limit)).fetchall()
+
+
+def purge_state(keep_run: int) -> None:
+    """/reset: drop facts, app records and their index rows of every run except `keep_run` (nothing old stays readable)."""
+    with _LOCK:
+        c = conn()
+        c.execute("BEGIN")
+        try:
+            if HAS_FTS5:
+                c.execute("DELETE FROM state_fts WHERE run_id<>?", (keep_run,))
+            c.execute("DELETE FROM facts WHERE run_id<>?", (keep_run,))
+            c.execute("DELETE FROM app_records WHERE run_id<>?", (keep_run,))
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
 
 
 def load_raw_messages(run_id: int) -> list:

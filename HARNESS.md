@@ -266,3 +266,28 @@ No summarising, no supersede/delete logic: `/message` makes NO model call and fi
 - Known gaps (kept on purpose for now): purely lexical (no synonyms: "anything important this week?" misses lines that
   share no word), head-truncation of long lines, no supersede/forget handling (the model sees both old and new lines,
   and the forgotten text), weekday names/ordinals ("Thursday", "the 5th") are not annotated.
+
+## 9. Memory phase 2: keyed app records + extracted facts (`appstate.py`, `facts.py`)
+
+The participant's design: BM25 alone cannot tell which value is current or what was cancelled, so two things run while
+messages stream in (both inside `/message`, both never raise; the raw line of phase 1 is always stored first):
+
+- **App events -> `app_records`** (`appstate.apply`, NO model call). One keyed record per object (`calendar:<id>`, `task:<key>`,
+  `reminder:<id>`, `doc:<id>`, `person:<id>`, `email:<thread>`, `slack:<channel|dm:<who>>[#thread]`). Keeps `cur_text` (latest
+  state), `prev_text` (what changed: a moved meeting is `... Fri 6 Nov 18:00 (was: Thu 5 Nov 17:00-17:45)`), a capped `history_json`,
+  `first/last/cancelled_msg_id`. Cancel keeps the record as `cancelled`; an update after a cancel revives it; an update of an
+  unknown key creates it ("earlier state unknown"). Email/slack messages are append-only (latest message + count).
+- **Chat -> `facts`** (`facts.extract_and_apply`): ONE model call per chat message (0 for events), strict JSON ops
+  `add|update|cancel` with key/value/about/date. The prompt carries the NOW header of that message, the existing keys (keys only,
+  current + cancelled, most recent first, <=600 est. tokens) and the chat with only USER lines as the source. An update marks the
+  old row `superseded` (kept, linked `superseded_by`/`supersedes`) and inserts the new `current` row; a cancel marks it `cancelled`.
+  Dates are resolved in code (valid ISO from the model else the message's date). The call goes through `agent.guarded_call` with a
+  `message` Budget limited to 1 call; bad JSON / failure / no budget -> nothing stored, trace event (`extract_bad_json`,
+  `extract_failed`, `extract_skipped`), `extract_ops` when applied. Partial op lists keep the valid ops.
+- **Answer** (`rawstore.select_state` + `pack`): still ONE call, same 3,600-token cap. Prompt = NOW header, `STATE:` lines
+  (`coffee: cappuccino (since 18 Nov, m149); previously: black (m036)`), `APP:` lines, then `MEMORY:` raw BM25 lines. STATE/APP are
+  chosen by BM25 over `state_fts` (facts: key, about, every value ever; app: key, cur/prev text) + 3 most recent facts and 3 most
+  recent non-communication records, capped at `STATE_APP_SHARE`=40% of the cap; raw lines fill the rest. Evidence ids stay a subset of
+  the ids shown in the prompt (STATE/APP lines carry real message ids). Trace: a `state` entry (ids, counts, tokens).
+- `/act` is unchanged. `/reset` deletes the facts / app records / `state_fts` rows of all earlier runs. Old DB files migrate
+  (new tables only). Known gaps: see the report that came with this change (forget requests, no pasted-text handling, ...).
