@@ -1,9 +1,8 @@
 """Memory system: HTTP-facing class used by server.py.
 
-Wiring only for now: raw messages are logged to SQLite (db.py), /act runs a ReAct tool loop
-(agent.py) over the mock world's tools (mcp_client.py), /answer is a placeholder.
-The actual memory layer (what to store, retrieval, supersede/forget) is NOT built yet: see
-the `# TODO(memory layer)` hooks below.
+Memory phase 1 (rawstore.py): every /message is stored verbatim + indexed (SQLite FTS5/BM25), /answer retrieves the top
+raw lines and makes ONE model call; /act runs a ReAct tool loop (agent.py) over the mock world's tools (mcp_client.py).
+Supersede/forget logic is NOT built yet: see the `# TODO(memory layer)` hooks below.
 
 Every LLM call goes through llm_chat()/llm() below, using OPENAI_BASE_URL / OPENAI_API_KEY / MODEL.
 At evaluation the proxy allows one model, 8,000 input tokens per call and a budget per request.
@@ -19,12 +18,14 @@ import functools
 import json
 import os
 import time
+import traceback
 import urllib.error
 import urllib.request
 
 import agent
 import budgets
 import db
+import rawstore
 import trace
 from prompts import ACT_SYSTEM, ANSWER_SYSTEM, user_turn
 from mcp_client import WorldClient
@@ -170,21 +171,30 @@ def _traced(endpoint: str, payload):
 class MemorySystem:
     def __init__(self) -> None:
         self.latest_ts: str | None = None   # "now" = timestamp of the latest message
+        self.store = rawstore.RawStore()     # memory phase 1: raw lines + BM25 (SQLite = source of truth, this = cache)
         db.conn()                            # create dirs/schema early
 
     @_traced("reset", lambda: {})
     def reset(self) -> None:
         """Start a new run (old logs stay in the DB) and clear in-memory state."""
-        db.new_run()
+        run = db.new_run()
         self.latest_ts = None
-        # TODO(memory layer): clear in-memory memory stores / indexes here.
+        self.store.clear()                   # the new run has no lines in SQLite either: nothing old is retrievable
+        try:
+            db.purge_raw_lines(run)          # old runs' index rows go too (logs stay): no stale lines, clean BM25 stats
+        except Exception:
+            traceback.print_exc()
 
     @_traced("message", lambda message: {"message": message})
     def add_message(self, message: dict) -> None:
-        """Log the raw message and return. No LLM call, no memory logic yet."""
+        """Memory phase 1: store the raw message verbatim + index its lines (SQLite + cache). No LLM call."""
         db.add_message_row(message)
         if isinstance(message, dict) and message.get("ts"):
             self.latest_ts = message["ts"]
+        try:
+            self.store.add(message)
+        except Exception:                    # an indexing failure must not stop NOW from advancing; /answer survives it
+            traceback.print_exc()
         # One Budget per /message request (<=2 calls, 10k tokens, shared by ALL model calls made here). No model
         # call is made today; the future memory layer must route every call through it (see agent.guarded_call).
         budget = budgets.Budget.for_kind("message")  # noqa: F841
@@ -193,13 +203,77 @@ class MemorySystem:
 
     @_traced("answer", lambda question: {"question": question})
     def answer(self, question: str) -> dict:
-        """Placeholder: tool-less model call that abstains unless the question answers itself."""
-        # TODO(memory layer): retrieve relevant memories (<=4,000 input tokens total) and add them
-        # to the user content below; fill `evidence` with what was actually used.
-        user = user_turn("Question", question, self.latest_ts)
-        out = agent.run_agent("answer", question, ANSWER_SYSTEM, user, client=None, tools=None,
-                              budget=budgets.Budget.for_kind("answer"), max_tokens=300, temperature=0.0)
-        return {"answer": out["reply"], "evidence": [], "trace": out["trace"]}
+        """Memory phase 1: BM25 over the raw lines -> ONE prompt (<= 3,600 est. tokens) -> ONE model call. Never raises."""
+        q = question if isinstance(question, str) else str(question or "")
+        tr: list[dict] = []
+        try:
+            return self._answer(q, tr)
+        except Exception as e:                      # graceful: a wrong "I don't know" beats a 500
+            traceback.print_exc()
+            tr.append({"type": "error", "note": f"answer failed: {type(e).__name__}: {e}"[:300]})
+            tr.append({"type": "result", "abstained": True})
+            return {"answer": "I don't know.", "evidence": [], "trace": tr}
+
+    def _answer(self, q: str, tr: list) -> dict:
+        now_ts = self.latest_ts or self.store.latest_ts()
+        try:
+            terms, ranked = self.store.search(q, rawstore.DEFAULT_K)
+        except Exception as e:
+            tr.append({"type": "retrieval", "query_terms": rawstore.query_terms(q), "candidates": 0,
+                       "error": f"{type(e).__name__}: {e}"[:200]})
+            tr.append({"type": "result", "abstained": True, "note": "retrieval failed, no model call made"})
+            return {"answer": "I don't know.", "evidence": [], "trace": tr}
+        packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM)
+        chosen = packed["chosen"]                                     # [(rank, Line, rendered)] chronological
+        ids = list(dict.fromkeys(ln.msg_id for _, ln, _ in chosen))
+        tr.append({"type": "retrieval", "query_terms": terms, "candidates": len(ranked), "now": now_ts})
+        tr.append({"type": "pack", "packed_ids": ids, "n_lines": len(chosen), "est_prompt_tokens": packed["est_tokens"],
+                   "cap": rawstore.PROMPT_CAP, "capped": packed["capped"], "truncated_lines": packed["truncated"],
+                   "skipped_lines": packed["skipped"]})
+        trace.emit("retrieval", question=q, query_terms=terms, candidates=len(ranked), packed_ids=ids,
+                   est_prompt_tokens=packed["est_tokens"], capped=packed["capped"], prompt=packed["user"])
+
+        budget = budgets.Budget.for_kind("answer")
+        budget.max_calls = 1                          # stricter than the 2 allowed: exactly ONE model call, no nudge
+        out = agent.run_agent("answer", q, ANSWER_SYSTEM, packed["user"], client=None, tools=None, budget=budget,
+                              max_tokens=400, temperature=0.0,
+                              meta={"memory": "raw_bm25", "candidates": len(ranked), "packed_ids": ids,
+                                    "est_prompt_tokens": packed["est_tokens"], "capped": packed["capped"]})
+        usage = self._llm_usage(out.get("session_id"))
+        tr.append({"type": "model_call", "status": out["status"], "calls": out["model_calls"],
+                   "est_input_tokens": out["budget"]["input_tokens_charged"], **usage})
+        reply = (out["reply"] or "").strip()
+        if out["status"] != "ok" or not reply:
+            tr.extend(out["trace"])
+            tr.append({"type": "result", "abstained": True, "note": f"model call unusable ({out['status']})"})
+            return {"answer": "I don't know.", "evidence": [], "trace": tr}
+
+        answer, used, dropped, mode = rawstore.parse_reply(reply, set(ids))
+        if not answer:
+            answer, used, mode = "I don't know.", [], "empty_answer"
+        elif mode != "json" and not used and not rawstore._ABSTAIN.search(answer):
+            # Formatting failed but the model answered: assume it used the two best-ranked lines.
+            used = list(dict.fromkeys(ln.msg_id for _, ln, _ in sorted(chosen, key=lambda x: x[0])))[:2]
+            mode += "+top2"
+        best = {}                                     # msg id -> best-ranked packed line of that message
+        for rank, ln, _ in sorted(chosen, key=lambda x: -x[0]):
+            best[ln.msg_id] = ln
+        evidence = [{"message_id": i, "text": f"{best[i].label}: {rawstore.snippet(best[i].text, terms)}"}
+                    for i in used if i in best]
+        tr.append({"type": "result", "abstained": not evidence, "used": [e["message_id"] for e in evidence],
+                   "dropped_ids": dropped, "parse": mode})
+        return {"answer": answer, "evidence": evidence, "trace": tr}
+
+    @staticmethod
+    def _llm_usage(session_id) -> dict:
+        """Provider-reported tokens of this /answer's model call (from llm_calls; {} when tracing is off)."""
+        try:
+            with db._LOCK:
+                r = db.conn().execute("SELECT prompt_tokens, completion_tokens FROM llm_calls WHERE session_id=? "
+                                      "ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+            return {"prompt_tokens": r[0], "completion_tokens": r[1]} if r else {}
+        except Exception:
+            return {}
 
     @_traced("act", lambda request, world=None: {"request": request, **(world or {})})
     def act(self, request: str, world: dict) -> dict:

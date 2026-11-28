@@ -234,3 +234,35 @@ The memory DESIGN is the participant's decision (AGENTS.md rule); this doc does 
 **Observed on the practice persona (persona_a):** `scripts/smoke_test.py` 17/17 passes; the harness with
 the offline judge scored about 32.2 (questions about 8.8 since there is no memory, actions about 67; 6 of 8
 jobs passed all hard checks); `/act` jobs took about 2-19 s and 2-9 model calls.
+
+## 8. Memory phase 1: raw store + BM25 + one-call answer (`rawstore.py`)
+
+The participant's design, nothing clever yet: store everything verbatim, know NOW, answer in ONE model call, cite real ids.
+No summarising, no supersede/delete logic: `/message` makes NO model call and finishes all work before returning.
+
+- **Store** (`RawStore.add`, called from `MemorySystem.add_message` after `db.add_message_row` keeps the whole message as
+  `messages.raw_json`): one compact line per chat turn (`USER`/`ASSISTANT`) or per app event (label `INBOUND`/`USER`/`ASSISTANT`
+  from `source`; text = app + op + key `data` fields, ISO datetimes rewritten as `Thu 5 Nov 2026 17:00`). Table
+  `raw_lines(run_id, seq, msg_id, turn_idx, ts, type, source, op, role_label, text)` + FTS5 `raw_fts(text)` (porter
+  unicode61, rowid = `raw_lines.id`, joined back for `run_id`). SQLite is the source of truth; `RawStore` is a per-run cache
+  rebuilt lazily when the run changes (`/reset` starts a new run and clears the cache; after a process restart without
+  `/reset`, `db.current_run()` resumes the newest run if it has lines). Old DB files migrate (new tables only). `/reset` also
+  deletes the `raw_lines`/`raw_fts` rows of all earlier runs (`db.purge_raw_lines`; logs such as `messages` stay), so nothing old
+  is retrievable and BM25 IDF is not polluted.
+- **Retrieval**: question -> lowercase word tokens, stopwords/1-letter dropped, each quoted, OR-ed -> FTS5 `bm25` over the
+  CURRENT run only, top K=40 (`rawstore.DEFAULT_K`).
+- **NOW header** (`prompts.now_header(latest_ts)`): `NOW: Thu 12 Nov 2026 16:45` + one `Day deltas:` line (yesterday, tomorrow,
+  next 7 days with `+Nd`, this/next week Mon..Sun). Explicit dates inside packed lines get `[=3 days ago]` / `[=in 2 days]`.
+- **Packing** (`rawstore.pack`): lines taken best-rank first until the estimated prompt (system + user, `budgets.py` counter)
+  would pass `PROMPT_CAP`=3,600 (a line that does not fit is skipped), each line cut at 500 chars, then rendered
+  chronologically: `m028 Mon 9 Nov (3d ago) USER: ...`.
+- **Answer**: `agent.run_agent("answer", tools=None)` with a Budget limited to ONE call (`max_calls=1`: no empty-reply nudge),
+  `max_tokens=400`; the model replies `{"answer", "used": [ids]}`. Evidence = `used` ids that were really packed (others
+  dropped) + a <=200-char snippet. Unparseable reply: whole text is the answer; ids found in it, else top-2 ranked lines unless
+  it says "never mentioned"/"don't know". Any failure returns `"I don't know."` with `evidence: []` and a trace.
+- **Trace** (always): `retrieval` (terms, candidates, now), `pack` (packed ids, est tokens, capped/truncated/skipped),
+  `model_call` (status, est + provider tokens), `result` (abstained, used, dropped_ids, parse). Also a `retrieval` JSONL event
+  and `sessions.meta_json` (`memory`, `packed_ids`, ...).
+- Known gaps (kept on purpose for now): purely lexical (no synonyms: "anything important this week?" misses lines that
+  share no word), head-truncation of long lines, no supersede/forget handling (the model sees both old and new lines,
+  and the forgotten text), weekday names/ordinals ("Thursday", "the 5th") are not annotated.

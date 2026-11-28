@@ -48,7 +48,16 @@ CREATE INDEX IF NOT EXISTS idx_http_requests_run ON http_requests(run_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_run ON sessions(run_id);
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
 CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id);
+CREATE TABLE IF NOT EXISTS raw_lines(  -- memory phase 1 (rawstore.py): one compact searchable line per chat turn / app event
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, seq INTEGER, msg_id TEXT, turn_idx INTEGER, ts TEXT,
+  type TEXT, source TEXT, op TEXT, role_label TEXT, text TEXT);
+CREATE INDEX IF NOT EXISTS idx_raw_lines_run ON raw_lines(run_id, seq);
 """
+# BM25 index over raw_lines.text: rowid = raw_lines.id (joined back for run_id/seq). Created apart from SCHEMA so a
+# SQLite build without FTS5 cannot stop the DB from opening (HAS_FTS5 then stays False).
+FTS_SCHEMA = ("CREATE VIRTUAL TABLE IF NOT EXISTS raw_fts USING fts5(text, "
+              "tokenize='porter unicode61 remove_diacritics 2')")
+HAS_FTS5 = False
 
 TABLES = ["runs", "sessions", "turns", "tool_calls", "tool_results", "messages",
           "llm_calls", "tool_schemas", "http_requests"]
@@ -64,7 +73,7 @@ def _db_path() -> str:
 
 def conn() -> sqlite3.Connection:
     """Shared connection (re-opened if HARNESS_DB changes, e.g. in tests). Use under _LOCK."""
-    global _CONN, _CONN_PATH, _TURNS_HAS_EST
+    global _CONN, _CONN_PATH, _TURNS_HAS_EST, HAS_FTS5
     path = _db_path()
     with _LOCK:
         if _CONN is None or _CONN_PATH != path:
@@ -75,6 +84,11 @@ def conn() -> sqlite3.Connection:
             c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA synchronous=NORMAL")
             c.executescript(SCHEMA)
+            try:
+                c.execute(FTS_SCHEMA)
+                HAS_FTS5 = True
+            except sqlite3.Error:
+                HAS_FTS5 = False
             for table, col, typ in _MIGRATIONS:
                 have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
                 if col not in have:
@@ -108,9 +122,23 @@ def current_run() -> int:
     """Current run id; lazily creates one if /reset was never called."""
     with _LOCK:
         if _current_run_id is None:
-            # Reuse nothing across process restarts: always begin a fresh run.
-            return new_run()
+            return _resume_or_new_run()
         return _current_run_id
+
+
+def _resume_or_new_run() -> int:
+    """After a process restart WITHOUT /reset: continue the newest run if it already holds raw lines (docker restart
+    mid-run: SQLite is the source of truth, rawstore.py rebuilds its cache from it); otherwise begin a fresh run."""
+    global _current_run_id
+    try:
+        c = conn()
+        last = c.execute("SELECT MAX(id) FROM runs").fetchone()[0]
+        if last and c.execute("SELECT 1 FROM raw_lines WHERE run_id=? LIMIT 1", (last,)).fetchone():
+            _current_run_id = last
+            return last
+    except sqlite3.Error:
+        pass
+    return new_run()
 
 
 def start_session(kind: str, request_text: str, meta: dict | None = None) -> int:
@@ -205,6 +233,70 @@ def add_message_row(message: dict) -> int:
     return _exec(
         "INSERT INTO messages(run_id, msg_id, ts, type, raw_json) VALUES (?,?,?,?,?)",
         (current_run(), m.get("id"), m.get("ts"), m.get("type"), json.dumps(message, ensure_ascii=False)))
+
+
+# ----------------------------------------------------------------------------- raw lines (memory phase 1)
+def add_raw_lines(run_id: int, rows: list) -> None:
+    """rows: (seq, msg_id, turn_idx, ts, type, source, op, role_label, text). One transaction: table + FTS index."""
+    if not rows:
+        return
+    with _LOCK:
+        c = conn()
+        c.execute("BEGIN")
+        try:
+            for r in rows:
+                cur = c.execute("INSERT INTO raw_lines(run_id, seq, msg_id, turn_idx, ts, type, source, op, role_label,"
+                                " text) VALUES (?,?,?,?,?,?,?,?,?,?)", (run_id, *r))
+                if HAS_FTS5:
+                    c.execute("INSERT INTO raw_fts(rowid, text) VALUES (?,?)", (cur.lastrowid, r[8]))
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+
+
+def purge_raw_lines(keep_run: int) -> None:
+    """/reset: drop the searchable lines (and FTS entries) of every run except `keep_run`, so nothing from an earlier
+    run is retrievable and BM25 statistics (IDF) are not polluted. Logs (messages, llm_calls, ...) are untouched."""
+    with _LOCK:
+        c = conn()
+        c.execute("BEGIN")
+        try:
+            if HAS_FTS5:
+                c.execute("DELETE FROM raw_fts WHERE rowid IN (SELECT id FROM raw_lines WHERE run_id<>?)", (keep_run,))
+            c.execute("DELETE FROM raw_lines WHERE run_id<>?", (keep_run,))
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+
+
+def search_raw(run_id: int, match: str, limit: int) -> list:
+    """BM25 over ONE run's lines: [(seq, bm25)] best first (bm25 is negative, lower = better). Raises sqlite3.Error."""
+    with _LOCK:
+        return conn().execute(
+            "SELECT l.seq, bm25(raw_fts) AS s FROM raw_fts JOIN raw_lines l ON l.id = raw_fts.rowid "
+            "WHERE raw_fts MATCH ? AND l.run_id = ? ORDER BY s LIMIT ?", (match, run_id, limit)).fetchall()
+
+
+def load_raw_lines(run_id: int) -> list:
+    """All lines of a run in seq order: (seq, msg_id, turn_idx, ts, type, source, op, role_label, text)."""
+    with _LOCK:
+        return conn().execute("SELECT seq, msg_id, turn_idx, ts, type, source, op, role_label, text FROM raw_lines "
+                              "WHERE run_id=? ORDER BY seq", (run_id,)).fetchall()
+
+
+def load_raw_messages(run_id: int) -> list:
+    """The verbatim messages of a run (parsed raw_json), in arrival order."""
+    with _LOCK:
+        rows = conn().execute("SELECT raw_json FROM messages WHERE run_id=? ORDER BY id", (run_id,)).fetchall()
+    out = []
+    for (r,) in rows:
+        try:
+            out.append(json.loads(r))
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def dump(limit: int = 20) -> dict:
