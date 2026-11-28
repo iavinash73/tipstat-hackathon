@@ -1,5 +1,54 @@
 # Tipstat Memory Hack 2026 - participant kit
 
+## This submission: how to run it and what it uses
+
+A long-term memory and tool-using agent for a personal assistant, served over HTTP on port 8000
+(`/health`, `/reset`, `/message`, `/answer`, `/act`, per [SPEC.md](SPEC.md)). Design and reasoning:
+[MEMORY.md](MEMORY.md). Engineering notes, budgets, observability and the eval recipe:
+[HARNESS.md](HARNESS.md).
+
+**Run it** (what the organisers run):
+
+```bash
+cp .env.example .env        # set OPENAI_API_KEY; base URL and model have defaults
+docker compose up --build   # host port 8000; PORT=8100 docker compose up --build to change the host port
+curl localhost:8000/health  # {"ok": true}
+```
+
+Without Docker: `python3 server.py` (reads `.env`; Python 3.11 locally, 3.12 in the image). There is no
+`build.sh`, no model download and no network use at runtime other than the LLM gateway and the mock world's
+tools. Memory lives in SQLite (`./state/harness.db`, inside the container at `/app/state`; `/reset` starts a
+new run).
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `OPENAI_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible gateway for every model call |
+| `OPENAI_API_KEY` | none | key for that gateway |
+| `MODEL` | `deepseek/deepseek-v4.1-flash` | the only runtime model |
+| `PORT` | `8000` | port of `server.py` |
+| `HARNESS_DB`, `TRACE_DIR`, `TRACE` | `./state/harness.db`, `./state/traces`, on (`0` = off) | SQLite log and JSONL traces |
+
+**Test and evaluate.** Offline stub suites (no network, no model):
+`python3 tests/test_safety_stub.py`, `tests/test_phase4_stub.py`, `tests/test_parity_stub.py`,
+`tests/test_fix3_stub.py`. Full harness runs follow the dev loop in step 7 below; the exact recipe with the
+budget proxy is in [HARNESS.md](HARNESS.md).
+
+**Libraries, APIs and models used**
+
+| Kind | What | Where / why |
+|---|---|---|
+| Libraries | Python standard library only (`sqlite3`, `http.server`, `urllib`, `json`, `re`, `hashlib`, `threading`, ...) | `requirements.txt` has no packages; no third-party import in runtime code |
+| Index | SQLite FTS5 (BM25), bundled with Python's `sqlite3` | lexical retrieval over stored lines and facts; checked inside the `python:3.12-slim` image |
+| Runtime model | `deepseek/deepseek-v4.1-flash` through the OpenAI-compatible Chat Completions API at `OPENAI_BASE_URL` | extraction, forget scoping, `/answer`, `/act` |
+| Tools | the organisers' mock world over MCP (streamable HTTP, JSON-RPC via `urllib`), with fallback to the plain-HTTP `tools_url` | `mcp_client.py`, `/act` only |
+| Base image / tooling | `python:3.12-slim`, Docker Compose (organiser files, unmodified) | build and run |
+| Dev only (not part of the system) | eval judge `z-ai/glm-5.3` via OpenRouter (the harness default) and Sarvam Token Factory `deepseekv4.1-flash-1017` | scoring local runs with `harness.run --judge llm` |
+| Dev only | coding assistant: Claude Sonnet 5.5 (T3 Code / Cursor harness), sub-agents Sonnet 5.5 high | see [MEMORY.md](MEMORY.md) section 8; sessions in `prompt_history/` |
+
+The rest of this page is the organisers' setup guide, unchanged.
+
+---
+
 Build the long-term memory of a personal assistant. **What** you are building is in
 [PROBLEM.md](PROBLEM.md); the exact API is in [SPEC.md](SPEC.md); the rules and scoring are in
 [RULES.md](RULES.md). This page gets your laptop ready, step by step.
