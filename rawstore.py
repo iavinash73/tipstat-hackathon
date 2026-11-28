@@ -413,6 +413,30 @@ def compose_user(header: str, rendered: list[str], question: str, state: list[st
     return "\n".join(parts)
 
 
+def with_user_siblings(ranked: list[Line]) -> list[Line]:
+    """An ASSISTANT line is only a reply: the USER lines of the same message carry the fact. Each ranked ASSISTANT line is
+    preceded by its message's trusted USER lines (when not ranked already), so a reply never stands in for what was said."""
+    try:
+        have = {ln.seq for ln in ranked}
+        need = {ln.msg_id for ln in ranked if ln.label == "ASSISTANT"}
+        if not need:
+            return ranked
+        sib: dict[str, list[Line]] = {}
+        for r in db.load_raw_lines(db.current_run()):
+            ln = Line(*r)
+            if ln.msg_id in need and ln.label == "USER" and not ln.untrusted and ln.seq not in have and not safety.hits(ln.text):
+                sib.setdefault(ln.msg_id, []).append(ln)
+        out, done = [], set()
+        for ln in ranked:
+            if ln.label == "ASSISTANT" and ln.msg_id not in done:
+                done.add(ln.msg_id)
+                out += sib.get(ln.msg_id, [])[:3]
+            out.append(ln)
+        return out
+    except Exception:
+        return ranked
+
+
 def pack(question: str, ranked: list[Line], now_ts: str | None, system: str, cap: int = PROMPT_CAP,
          state_items: list[StateItem] | None = None, rules: list[str] | None = None,
          tombs: list[str] | None = None, sections: list[str] | None = None) -> dict:
@@ -443,6 +467,7 @@ def pack(question: str, ranked: list[Line], now_ts: str | None, system: str, cap
     state_tokens = est(compose_user(header, [], q, sl, al, rules, sec)) - base
     chosen: list[tuple] = []
     skipped = 0
+    ranked = with_user_siblings(ranked)
     for rank, ln in enumerate(ranked):
         r, cut = render_line(ln, now)
         trial = sorted(chosen + [(rank, ln, r, cut)], key=lambda x: x[1].seq)
@@ -504,7 +529,74 @@ LOOPS_CAP = 400            # est. tokens shared by OPEN + ACTIVITIES in /answer 
 OPEN_HEADER = "OPEN (items still open as of NOW; done ones are closed):"
 ACT_HEADER = "ACTIVITIES (one line per occurrence, sorted by date):"
 COUNT_NOTE = "Count (dated, not cancelled, the user's own, on or before NOW)"
+COUNT_CANDIDATES = ("Candidates only (no code count): count each entry that is of the asked type, whatever it is called; "
+                    "STATE and MEMORY may hold more occurrences.")
 OPEN_VALUE_CHARS = 160
+BOOKING_WORDS = re.compile(r"\b(?:booking|booked|confirm(?:ed|ation)|reservation|reference|itinerary|e-?ticket|check-?in|check-?out|pnr)\b", re.I)
+BOOKING_CHARS = 520
+
+
+def text_days(text: str, today: dt.date) -> list[dt.date]:
+    """Calendar days written in a text ('24 December 2026', 'Dec 28', '2026-12-24'); a day without a year = the next such day."""
+    out = []
+    for m in _YMD.finditer(text or ""):
+        try:
+            out.append(dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            pass
+    for m in list(_DMY.finditer(text or "")) + list(_MDY.finditer(text or "")):
+        a, b, y = m.group(1), m.group(2), m.group(3)
+        dd, mon = (int(a), b) if a.isdigit() else (int(b), a)
+        mi = _MON_NUM.get(mon[:3].lower())
+        for yy in ([int(y)] if y else [today.year, today.year + 1]):
+            try:
+                c = dt.date(yy, mi, dd)
+            except (ValueError, TypeError):
+                continue
+            if y or c >= today - dt.timedelta(days=45):
+                out.append(c)
+                break
+    return out
+
+
+def booking_lines(run: int, days, now: dt.datetime | None, n: int = 2) -> list[Line]:
+    """Trusted INBOUND emails / docs that read like a booking or confirmation AND name one of `days` (the days of a plan the
+    question or request is about). They rarely share words with the request (a venue name instead of the city), so they are
+    linked by date, newest first."""
+    days = {d for d in days if d}
+    if not days or not now:
+        return []
+    out = []
+    for r in reversed(db.load_raw_lines(run)):
+        ln = Line(*r)
+        if (ln.label != "INBOUND" or ln.op not in ("add_email", "add_doc", "update_doc") or ln.untrusted
+                or not BOOKING_WORDS.search(ln.text) or safety.hits(ln.text) or safety.has_untrusted(ln.text) or safety.REMOVED in ln.text):
+            continue
+        if days & set(text_days(ln.text, now.date())):
+            out.append(ln)
+            if len(out) >= n:
+                break
+    return out
+
+
+def plan_days(run: int, keys) -> list[dt.date]:
+    """Days of the current plan / activity facts with these keys (the fact day plus any day written in the value)."""
+    out = []
+    for ch in facts.chains(run):
+        h = ch[-1]
+        if h["key"] in keys and h["status"] == "current" and (h.get("type") or "detail") in ("plan", "activity"):
+            d = _iso_day(h.get("fact_date"))
+            if d:
+                out += [d] + text_days(h["value"], d)
+    return out
+
+
+def deadline_first(heads: list[dict], today: dt.date | None) -> list[dict]:
+    """Order in which open items claim the capped room: those that name a day still ahead (a deadline) first, then newest."""
+    if not today:
+        return list(reversed(heads))
+    ahead = [h for h in heads if any(d >= today for d in text_days(h["value"], today))]
+    return ahead + [h for h in reversed(heads) if h not in ahead]
 
 
 OPEN_TASKS = 6
@@ -518,18 +610,20 @@ def open_line(h: dict, ry: int) -> str:
             f"({'from ' + who + ', ' if who else ''}{'since ' + since + ', ' if since else ''}{h['msg_id']})")
 
 
-def _open_lines(run: int, ry: int, cap: int) -> tuple[list[str], list[StateItem], int]:
+def _open_lines(run: int, ry: int, cap: int, today: dt.date | None = None) -> tuple[list[str], list[StateItem], int]:
     """(rendered OPEN lines in date order, items, n_open). Newest kept when the cap bites; '+N more' says so."""
     heads = facts.open_commitments(run)
     rendered = [(h, open_line(h, ry)) for h in heads]
     used, keep = budgets.approx_tokens(OPEN_HEADER) + 1, []
-    for h, ln in reversed(rendered):                       # newest first
+    by_id = {id(h): ln for h, ln in rendered}
+    for h in deadline_first(heads, today):                 # items with a deadline still ahead first, then newest first
+        ln = by_id[id(h)]
         t = budgets.approx_tokens(ln) + 1
         if used + t > cap - 8:                              # 8 = room for the '+N more' line
             break
         keep.append((h, ln))
         used += t
-    keep.reverse()
+    keep.sort(key=lambda x: heads.index(x[0]))
     lines = [ln for _, ln in keep]
     if len(keep) < len(rendered):
         lines.append(f"+{len(rendered) - len(keep)} more older open commitments not shown")
@@ -564,12 +658,23 @@ def _activities(question: str, run: int, now_ts: str | None, cap: int) -> tuple[
     now = parse_ts(now_ts)
     today = now.date().isoformat() if now else dt.date.max.isoformat()
     qstems = {_stem1(t) for t in query_terms(question)}
-    acts = [ch[-1] for ch in facts.chains(run) if (ch[-1].get("type") or "detail") == "activity" and ch[-1].get("fact_date")
-            and not safety.hits(ch[-1]["key"] + " " + ch[-1]["value"])]
+    heads = [ch[-1] for ch in facts.chains(run) if ch[-1].get("fact_date") and not safety.hits(ch[-1]["key"] + " " + ch[-1]["value"])]
+    acts = [h for h in heads if (h.get("type") or "detail") == "activity"]
+    # a plan whose day has passed happened too (a booked trip, an outing): it is an occurrence of whatever its key names
+    past_plans = [h for h in heads if (h.get("type") or "detail") == "plan" and h["status"] == "current"
+                  and h["about"] == "self" and h["fact_date"] <= today]
     match = [h for h in acts if {_stem1(w) for w in (h.get("kind") or "").split("_") if w} & qstems]
+    exact = bool(match)                                    # every match is an activity of the asked kind: the count is safe
+    extra = [h for h in acts + past_plans if h not in match
+             and {_stem1(w) for w in re.findall(r"[a-z]+", h["key"].lower()) if len(w) >= 3} & qstems]
+    if extra:
+        match, exact = match + extra, False
     if not match and acts and query_terms(question):
         ids = {rid for rid, _ in db.search_state(run, fts_match(query_terms(question)), STATE_K)}
         match = [h for h in acts if 2 * h["id"] in ids]
+        exact = False
+    if not match and acts:                                 # the question names a category no entry is named after: show them all
+        match, exact = list(acts), False
     if not match:
         return [], [], {}
     counted = sorted((h for h in match if h["status"] == "current" and h["about"] == "self" and h["fact_date"] <= today),
@@ -598,6 +703,8 @@ def _activities(question: str, run: int, now_ts: str | None, cap: int) -> tuple[
     keep.reverse()
     m = len(keep)
     hint = f"{COUNT_NOTE}: {n} (listed: {n})" if m == n else f"{COUNT_NOTE}: {n} (showing {m} of {n}, older ones omitted)"
+    if not exact:                                          # candidates, not a safe count: the model picks the ones that fit
+        hint = COUNT_CANDIDATES
     lines = [render(h) for h in keep] + ([tail] if tail else []) + [hint]
     items = [StateItem("act", h["key"], render(h), [h["msg_id"]], 2 * h["id"], h["seq"]) for h in keep]
     return lines, items, {"count": n, "listed": m, "matched": len(match), "keys": [h["key"] for h in acts]}
@@ -615,7 +722,7 @@ def loops_sections(question: str, run: int, now_ts: str | None) -> tuple[list[st
     info: dict = {}
     cap_open = LOOPS_CAP // 2 if want_open and want_act else LOOPS_CAP
     if want_open:
-        lines, its, n_open = _open_lines(run, ry, cap_open)
+        lines, its, n_open = _open_lines(run, ry, cap_open, now.date() if now else None)
         info["open_total"], info["open_shown"] = n_open, len(its)
         if lines:
             sections.append(OPEN_HEADER + "\n" + "\n".join(lines))
@@ -727,7 +834,9 @@ def _act_dated(run: int, dates: list, now: dt.datetime | None, skip: set) -> tup
         hit_date = tp in ("plan", "activity") and near(d)
         if not hit_date and not _CLOCK_OR_DAY.search(h["value"] or ""):
             continue
-        text = facts.line([h], ry)[0]
+        text = facts.line([h] if hit_date else ch[-2:], ry)[0]   # a routine keeps its previous value (it may hold the weekdays)
+        if safety.hits(text):
+            text = facts.line([h], ry)[0]
         if safety.hits(text):
             continue
         (dated if hit_date else routine).append((d or nd, "- " + annotate_dates(text[:STATE_LINE_CHARS], nd, None)))
@@ -833,6 +942,7 @@ def act_pack(request: str, now_ts: str | None, run: int | None = None) -> tuple[
     except Exception as e:
         info["dated_error"] = f"{type(e).__name__}: {e}"[:120]
     related: list[str] = []
+    hits_: list = []
     try:
         items, sinfo = select_state(request, now_ts, skip | dated_keys, force_ahead=False)
         hits_ = [it for it in items[:sinfo.get("bm25_hits", 0)]
@@ -844,12 +954,15 @@ def act_pack(request: str, now_ts: str | None, run: int | None = None) -> tuple[
     try:
         used = budgets.approx_tokens(ACT_OPEN_HEADER) + 1
         rendered = [open_line(h, ry) for h in open_h]
-        for ln in reversed(rendered):                       # newest first
+        kept = []
+        for h in deadline_first(open_h, now.date() if now else None):   # a deadline still ahead first, then newest first
+            ln = open_line(h, ry)
             t = budgets.approx_tokens(ln) + 1
             if used + t > ACT_OPEN_CAP - 8:
                 break
-            commits.insert(0, ln)
+            kept.append(h)
             used += t
+        commits = [open_line(h, ry) for h in open_h if h in kept]
         if len(commits) < len(rendered):
             commits.append(f"+{len(rendered) - len(commits)} more older open commitments not shown")
     except Exception:
@@ -862,6 +975,11 @@ def act_pack(request: str, now_ts: str | None, run: int | None = None) -> tuple[
         info["people_error"] = f"{type(e).__name__}: {e}"[:120]
     try:
         history = _take(_act_history(run, request, now), ACT_HISTORY_HEADER, ACT_HISTORY_CAP)
+        keys = {it.ref for it in hits_[:6] if it.kind == "fact"} if related else set()
+        shown = "\n".join(history)
+        for ln in booking_lines(run, plan_days(run, keys), now, 1):
+            if f"{ln.msg_id} " not in shown:
+                history.append(render_line(ln, now, BOOKING_CHARS)[0])   # last = dropped last when the pack is trimmed
     except Exception as e:
         info["history_error"] = f"{type(e).__name__}: {e}"[:120]
     try:

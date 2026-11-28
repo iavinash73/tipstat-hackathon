@@ -536,6 +536,17 @@ def extract_and_apply(message: dict, run: int, budget: "budgets.Budget | None" =
             except Exception as e:                    # one bad op never aborts the rest
                 traceback.print_exc()
                 out["applied"].append({**op, "result": f"error {type(e).__name__}: {e}"[:120]})
+        if not inbound:
+            try:
+                touched = {o.get("key") for o in ops}
+                closed = close_done_commitments(run, user_texts, str(message.get("id") or ""), message.get("ts"), touched)
+                out["applied"] += closed
+                if not ops and not closed and not safety.is_forget_message(message):
+                    kept = keep_detail(run, user_texts, str(message.get("id") or ""), message.get("ts"))
+                    if kept:
+                        out["applied"].append(kept)
+            except Exception:
+                traceback.print_exc()
         out["status"] = "ok"
         out["dropped_ops"] = notes
         trace.emit("extract_ops", msg_id=out["msg_id"], ops=out["applied"], dropped=notes, keys_shown=info.get("keys_shown"),
@@ -839,10 +850,74 @@ def _cwords(text: str) -> set:
             if len(w) >= 3 and w not in rawstore.STOP} - {"done", "book", "sent", "paid", "finish", "complet", "bought"}
 
 
+_DID = {"book": "booked", "buy": "bought", "send": "sent", "pay": "paid", "submit": "submitted", "file": "filed",
+        "order": "ordered", "renew": "renewed", "return": "returned", "cancel": "cancelled", "call": "called",
+        "email": "emailed", "share": "shared", "post": "posted", "sign": "signed", "pick": "picked", "get": "got"}
+_GENERIC = {"ticket", "flight", "thing", "stuff", "week", "today", "day", "one", "time", "for", "the"}
+
+
+def close_done_commitments(run: int, user_texts: list[str], msg_id: str, msg_ts, touched=()) -> list[dict]:
+    """Closure in code. The extractor often records 'booked X' as a NEW fact and leaves the matching open commitment
+    untouched (its value may not even keep the word 'booked'). So: a USER sentence that says the past form of the verb an
+    open commitment starts with ('book ...' -> 'booked ...'), is not negated and shares one more specific word with that
+    commitment (a place, a name, an object) closes it as done. Keys touched by this message's own ops are left alone."""
+    out = []
+    try:
+        import rawstore
+        sents = [s for t in user_texts for s in re.split(r"(?<=[.!?])\s+|\n+", str(t or "")) if s.strip()]
+        if not sents:
+            return out
+        for h in [ch[-1] for ch in chains(run)]:
+            if (h["status"] != "current" or (h.get("type") or "detail") != "commitment" or h["key"] in touched
+                    or h["msg_id"] == msg_id or h.get("kind") == OWED):
+                continue
+            words = re.findall(r"[a-z0-9]+", (h["key"] + " " + h["value"]).lower())
+            verbs = [v for v in _DID if v in words[:6] or v in h["key"].lower().split("_")[:2]]
+            if not verbs:
+                continue
+            rest = {rawstore._stem1(w) for w in words if len(w) >= 4 and w not in rawstore.STOP} \
+                - set(verbs) - set(_DID.values()) - _GENERIC
+            for s in sents:
+                low = s.lower()
+                m = next((mm for v in verbs for mm in [re.search(rf"\b{_DID[v]}\b", low)] if mm), None)
+                if not m or _NOT_DONE.search(low[:m.start()][-40:]) or re.search(r"\b(?:not|n't|never)\b", low):
+                    continue
+                sw = {rawstore._stem1(w) for w in re.findall(r"[a-z0-9]+", low) if len(w) >= 4}
+                if rest & sw:
+                    out.append(apply_op(run, {"op": "cancel", "key": h["key"], "value": "done", "about": h["about"],
+                                              "type": "commitment"}, msg_id, msg_ts))
+                    break
+    except Exception:
+        traceback.print_exc()
+    return out
+
+
+def keep_detail(run: int, user_texts: list[str], msg_id: str, msg_ts) -> dict | None:
+    """Extraction returned nothing for a user turn that names a person or place (a capitalised word that does not open a
+    sentence): keep one short 'detail' fact so the mention stays findable and outranks assistant filler."""
+    try:
+        text = " ".join(t for t in user_texts if t).strip()
+        if not (12 <= len(text) <= 400) or safety.hits(text) or safety.has_untrusted(text) or safety.REMOVED in text:
+            return None
+        names = [w for w in re.findall(r"(?<![.!?]\s)(?<!^)\b[A-Z][a-z]{2,}\b", text) if w.lower() not in _NOT_NAMES]
+        first = re.match(r"\s*([A-Z][a-z]{2,})\s+(?:texted|called|said|asked|wants|wanted|messaged|pinged|invited|suggested)\b", text)
+        if first and first.group(1).lower() not in _NOT_NAMES:
+            names.insert(0, first.group(1))
+        if not names:
+            return None
+        key = norm_key(f"mention_{names[0]}_{str(msg_id)}")
+        return apply_op(run, {"op": "add", "key": key, "value": text[:VALUE_CHARS], "about": "self", "type": "detail",
+                              "date": ""}, msg_id, msg_ts)
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
 def open_commitments(run: int) -> list[dict]:
     """Heads of OPEN commitments: type commitment, status current (done/dropped ones are cancelled), by fact date."""
     all_heads = [ch[-1] for ch in chains(run)]
     heads = [h for h in all_heads if h["status"] == "current" and (h.get("type") or "detail") == "commitment"
+             and (h.get("about") in (None, "", "self") or h.get("kind") in (ASKED, OWED))   # someone else's task is not the user's
              and not safety.hits(h["key"] + " " + h["value"])]
     try:                                               # a LATER fact says it was done / booked: no longer open
         later = [(h["seq"], _cwords(h["value"] + " " + h["key"])) for h in all_heads

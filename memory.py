@@ -334,6 +334,14 @@ class MemorySystem:
         except Exception as e:                                        # STATE/APP are a bonus: raw lines still answer
             traceback.print_exc()
             state_items, sinfo = [], {"error": f"{type(e).__name__}: {e}"[:200]}
+        try:    # a booking / confirmation email shares few words with the question: link it by the days of the plans it hit
+            keys = {it.ref for it in state_items[:min(8, sinfo.get("bm25_hits", 0))] if it.kind == "fact"}
+            have = {ln.seq for ln in ranked}
+            extra = [ln for ln in rawstore.booking_lines(run, rawstore.plan_days(run, keys), rawstore.parse_ts(now_ts), 2)
+                     if ln.seq not in have]
+            ranked = ranked[:3] + extra + ranked[3:]
+        except Exception:
+            traceback.print_exc()
         packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM, state_items=state_items,
                                rules=[r.line for r in rules], tombs=tombs, sections=sections)
         tr.append({"type": "rules", "n_rules": len(rules), "rule_keys": [r.ref for r in rules], "n_tombstones": len(tombs),
