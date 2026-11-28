@@ -1,0 +1,226 @@
+"""SQLite persistence (stdlib). One global lock + one shared connection, WAL mode.
+
+Path: env HARNESS_DB (default ./state/harness.db). A /reset starts a new run; old logs are kept.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+
+_LOCK = threading.RLock()
+_CONN: sqlite3.Connection | None = None
+_CONN_PATH: str | None = None
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, started_ts REAL);
+CREATE TABLE IF NOT EXISTS sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, kind TEXT, request_text TEXT,
+  started_ts REAL, ended_ts REAL, status TEXT, final_reply TEXT, meta_json TEXT);
+CREATE TABLE IF NOT EXISTS turns(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, idx INTEGER, role TEXT, content TEXT,
+  ts REAL, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
+  est_prompt_tokens INTEGER);  -- prompt_tokens = provider-reported; est_prompt_tokens = our (gateway-style) estimate
+CREATE TABLE IF NOT EXISTS tool_calls(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, turn_id INTEGER, call_id TEXT,
+  name TEXT, arguments_json TEXT, ts REAL);
+CREATE TABLE IF NOT EXISTS tool_results(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tool_call_id INTEGER, result_text TEXT, is_error INTEGER,
+  latency_ms REAL, ts REAL);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, msg_id TEXT, ts TEXT, type TEXT, raw_json TEXT);
+CREATE TABLE IF NOT EXISTS llm_calls(   -- one row per HTTP attempt to the model gateway (see trace.py)
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, session_id INTEGER, http_request_id INTEGER,
+  call_idx INTEGER, attempt INTEGER, retry_reason TEXT, started_ts REAL, latency_ms REAL, model TEXT,
+  request_json TEXT,   -- exact body sent, except `tools` (stored once in tool_schemas, see tools_hash)
+  response_json TEXT,  -- raw provider response (choices[0].message, finish_reason, usage, ...)
+  est_input_tokens INTEGER, prompt_tokens INTEGER, completion_tokens INTEGER, finish_reason TEXT,
+  tools_hash TEXT, tools_count INTEGER, budget_json TEXT, error_json TEXT);
+CREATE TABLE IF NOT EXISTS tool_schemas(hash TEXT PRIMARY KEY, json TEXT);
+CREATE TABLE IF NOT EXISTS http_requests(  -- one row per /reset /message /answer /act call
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, session_id INTEGER, endpoint TEXT, started_ts REAL,
+  latency_ms REAL, now_ts TEXT, request_json TEXT, response_json TEXT, status TEXT);
+CREATE INDEX IF NOT EXISTS idx_llm_calls_session ON llm_calls(session_id);
+CREATE INDEX IF NOT EXISTS idx_llm_calls_run ON llm_calls(run_id);
+CREATE INDEX IF NOT EXISTS idx_http_requests_run ON http_requests(run_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_run ON sessions(run_id);
+CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
+CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id);
+"""
+
+TABLES = ["runs", "sessions", "turns", "tool_calls", "tool_results", "messages",
+          "llm_calls", "tool_schemas", "http_requests"]
+# Nullable columns added to old tables (ALTER TABLE in conn(); an old DB file keeps working either way).
+_MIGRATIONS = [("sessions", "http_request_id", "INTEGER"), ("tool_results", "transport", "TEXT")]
+_COLS: dict[str, set] = {}
+_current_run_id: int | None = None
+
+
+def _db_path() -> str:
+    return os.environ.get("HARNESS_DB", "./state/harness.db")
+
+
+def conn() -> sqlite3.Connection:
+    """Shared connection (re-opened if HARNESS_DB changes, e.g. in tests). Use under _LOCK."""
+    global _CONN, _CONN_PATH, _TURNS_HAS_EST
+    path = _db_path()
+    with _LOCK:
+        if _CONN is None or _CONN_PATH != path:
+            _TURNS_HAS_EST = True
+            d = os.path.dirname(os.path.abspath(path))
+            os.makedirs(d, exist_ok=True)
+            c = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.executescript(SCHEMA)
+            for table, col, typ in _MIGRATIONS:
+                have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+                if col not in have:
+                    try:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+                    except sqlite3.Error:
+                        pass
+                _COLS[table] = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+            _CONN, _CONN_PATH = c, path
+        return _CONN
+
+
+def _exec(sql: str, args=()) -> int:
+    with _LOCK:
+        cur = conn().execute(sql, args)
+        return cur.lastrowid
+
+
+def new_run() -> int:
+    global _current_run_id
+    _current_run_id = _exec("INSERT INTO runs(started_ts) VALUES (?)", (time.time(),))
+    return _current_run_id
+
+
+def peek_run() -> int | None:
+    """Current run id WITHOUT creating one (used by trace.py)."""
+    return _current_run_id
+
+
+def current_run() -> int:
+    """Current run id; lazily creates one if /reset was never called."""
+    with _LOCK:
+        if _current_run_id is None:
+            # Reuse nothing across process restarts: always begin a fresh run.
+            return new_run()
+        return _current_run_id
+
+
+def start_session(kind: str, request_text: str, meta: dict | None = None) -> int:
+    return _exec(
+        "INSERT INTO sessions(run_id, kind, request_text, started_ts, status, meta_json) VALUES (?,?,?,?,?,?)",
+        (current_run(), kind, request_text, time.time(), "running", json.dumps(meta or {}, ensure_ascii=False)))
+
+
+_TURNS_HAS_EST = True   # flips to False if an old DB file lacks the est_prompt_tokens column (no migration)
+
+
+def add_turn(session_id: int, idx: int, role: str, content, model: str | None = None,
+             prompt_tokens: int | None = None, completion_tokens: int | None = None,
+             est_prompt_tokens: int | None = None) -> int:
+    """prompt_tokens is the provider's number; est_prompt_tokens is our own estimate (budgets.py)."""
+    global _TURNS_HAS_EST
+    if content is not None and not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False)
+    base = (session_id, idx, role, content, time.time(), model, prompt_tokens, completion_tokens)
+    if _TURNS_HAS_EST:
+        try:
+            return _exec("INSERT INTO turns(session_id, idx, role, content, ts, model, prompt_tokens,"
+                         " completion_tokens, est_prompt_tokens) VALUES (?,?,?,?,?,?,?,?,?)",
+                         base + (est_prompt_tokens,))
+        except sqlite3.OperationalError:   # old DB file without the column
+            _TURNS_HAS_EST = False
+    return _exec("INSERT INTO turns(session_id, idx, role, content, ts, model, prompt_tokens, completion_tokens)"
+                 " VALUES (?,?,?,?,?,?,?,?)", base)
+
+
+def add_tool_call(session_id: int, turn_id: int | None, call_id: str, name: str, arguments) -> int:
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments, ensure_ascii=False)
+    return _exec(
+        "INSERT INTO tool_calls(session_id, turn_id, call_id, name, arguments_json, ts) VALUES (?,?,?,?,?,?)",
+        (session_id, turn_id, call_id, name, arguments, time.time()))
+
+
+def add_tool_result(tool_call_id: int, result_text: str, is_error: bool, latency_ms: float,
+                    transport: str | None = None) -> int:
+    conn()
+    if "transport" in _COLS.get("tool_results", ()):
+        return _exec("INSERT INTO tool_results(tool_call_id, result_text, is_error, latency_ms, ts, transport)"
+                     " VALUES (?,?,?,?,?,?)",
+                     (tool_call_id, result_text, 1 if is_error else 0, latency_ms, time.time(), transport))
+    return _exec(
+        "INSERT INTO tool_results(tool_call_id, result_text, is_error, latency_ms, ts) VALUES (?,?,?,?,?)",
+        (tool_call_id, result_text, 1 if is_error else 0, latency_ms, time.time()))
+
+
+def end_session(session_id: int, status: str, final_reply: str = "", meta: dict | None = None) -> None:
+    with _LOCK:
+        if meta is not None:
+            _exec("UPDATE sessions SET ended_ts=?, status=?, final_reply=?, meta_json=? WHERE id=?",
+                  (time.time(), status, final_reply, json.dumps(meta, ensure_ascii=False), session_id))
+        else:
+            _exec("UPDATE sessions SET ended_ts=?, status=?, final_reply=? WHERE id=?",
+                  (time.time(), status, final_reply, session_id))
+
+
+def link_session_http(session_id: int, http_request_id: int | None) -> None:
+    conn()
+    if http_request_id and "http_request_id" in _COLS.get("sessions", ()):
+        _exec("UPDATE sessions SET http_request_id=? WHERE id=?", (http_request_id, session_id))
+
+
+def put_tool_schema(h: str, tools_json: str) -> None:
+    _exec("INSERT OR IGNORE INTO tool_schemas(hash, json) VALUES (?,?)", (h, tools_json))
+
+
+def add_llm_call(**f) -> int:
+    cols = ["run_id", "session_id", "http_request_id", "call_idx", "attempt", "retry_reason", "started_ts",
+            "latency_ms", "model", "request_json", "response_json", "est_input_tokens", "prompt_tokens",
+            "completion_tokens", "finish_reason", "tools_hash", "tools_count", "budget_json", "error_json"]
+    return _exec(f"INSERT INTO llm_calls({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                 tuple(f.get(c) for c in cols))
+
+
+def add_http_request(run_id, endpoint, started_ts, now_ts, request_json, session_id=None) -> int:
+    return _exec("INSERT INTO http_requests(run_id, session_id, endpoint, started_ts, now_ts, request_json, status)"
+                 " VALUES (?,?,?,?,?,?,?)", (run_id, session_id, endpoint, started_ts, now_ts, request_json, "running"))
+
+
+def finish_http_request(hid: int, session_id, latency_ms: float, response_json: str, status: str) -> None:
+    _exec("UPDATE http_requests SET session_id=?, latency_ms=?, response_json=?, status=? WHERE id=?",
+          (session_id, latency_ms, response_json, status, hid))
+
+
+def add_message_row(message: dict) -> int:
+    """Store a raw stream message exactly as received."""
+    m = message if isinstance(message, dict) else {}
+    return _exec(
+        "INSERT INTO messages(run_id, msg_id, ts, type, raw_json) VALUES (?,?,?,?,?)",
+        (current_run(), m.get("id"), m.get("ts"), m.get("type"), json.dumps(message, ensure_ascii=False)))
+
+
+def dump(limit: int = 20) -> dict:
+    """Debug helper: row counts per table plus the most recent rows of each."""
+    out: dict = {}
+    with _LOCK:
+        c = conn()
+        for t in TABLES:
+            n = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            cur = c.execute(f"SELECT * FROM {t} ORDER BY rowid DESC LIMIT ?", (limit,))
+            cols = [d[0] for d in cur.description]
+            out[t] = {"count": n, "recent": [dict(zip(cols, r)) for r in cur.fetchall()]}
+    return out
+
+
+def counts() -> dict:
+    with _LOCK:
+        c = conn()
+        return {t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in TABLES}

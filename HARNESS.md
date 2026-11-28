@@ -1,0 +1,210 @@
+# HARNESS.md - the boilerplate harness (TLDR)
+
+**What it is:** a working plumbing layer for the Tipstat Memory Hack 2026: the 5 HTTP endpoints, a
+tool-using agent loop for `/act`, and a SQLite log of everything. **What it is NOT:** a memory
+system. There is intentionally no memory/context layer: `/message` only logs raw messages,
+`/answer` is a tool-less placeholder that abstains, and `/act` runs with no remembered context.
+Memory design (what to store, retrieval, supersede, forget, injected text) is up to the participant.
+
+## 1. Architecture
+
+```
+POST /reset    -> MemorySystem.reset()        -> db.new_run(), latest_ts = None
+POST /message  -> MemorySystem.add_message()  -> db.add_message_row(raw msg); latest_ts = msg["ts"]   (no LLM call)
+POST /answer   -> MemorySystem.answer()       -> agent.run_agent("answer", no tools)                 -> llm_chat
+POST /act      -> MemorySystem.act()          -> WorldClient.list_tools() -> agent.run_agent("act")
+                                                    llm_chat <-> WorldClient.call_tool (MCP, else HTTP)
+every model/tool step of /answer and /act is logged to SQLite (db.py) + JSONL (trace.py)
+```
+
+| File | Responsibility |
+|---|---|
+| `server.py` | Provided HTTP wrapper (stdlib `ThreadingHTTPServer`); loads `.env` (never overrides set vars); `MEMORY_IMPL=module:Class` (default `memory:MemorySystem`); `PORT` (default 8000); `/health`; 500 + JSON on exceptions |
+| `memory.py` | `MemorySystem` (reset/add_message/answer/act), prompts `ACT_SYSTEM`/`ANSWER_SYSTEM`, `llm_chat()` (the single LLM entry point) and `llm()` |
+| `agent.py` | `run_agent()`: ReAct / function-calling loop, `guarded_call()` (budget check/fit/charge before every model call), trace building. Never raises |
+| `mcp_client.py` | `WorldClient`: MCP over streamable HTTP (JSON-RPC via urllib) with fallback to plain HTTP `tools_url` |
+| `budgets.py` | gateway-exact token counter, per-request `Budget`, `fit_to_cap`, all limit constants |
+| `db.py` | SQLite (stdlib, WAL, one lock + one shared connection), schema, run/session/turn/tool/llm-call/http-request logging |
+| `trace.py` | Observability: JSONL event log, thread-local request context, llm_call/http helpers (section 4). Never raises |
+| `scripts/inspect_trace.py` | CLI to list/show/summarise/join/export traced sessions (section 4) |
+
+LLM config (env names only): `OPENAI_BASE_URL` (default `https://openrouter.ai/api/v1`),
+`OPENAI_API_KEY`, `MODEL` (default `deepseek/deepseek-v4.1-flash`). `.env` is git-ignored.
+`llm_chat` sends `reasoning: {"effort": "none"}` because the model is a reasoning model and would
+otherwise spend `max_tokens` on hidden reasoning and return empty content. If the gateway rejects
+that field (HTTP 400 mentioning "reasoning") it is dropped for good and `max_tokens` is raised to
+at least 2000. An empty reply with `finish_reason == "length"` is retried once with
+`max(max_tokens*4, 3000)`. Provider extras (e.g. `reasoning`) are dropped from the returned message.
+
+## 2. The ReAct loop (`agent.run_agent`) and the client-side LLM budget (`budgets.py`)
+
+The gateway (`harness/proxy.py`) rejects over-cap calls (413) and over-budget requests (429). We never send such a
+call: `budgets.py` replicates the gateway's counting exactly (`approx_tokens` + `billable_text`, copied from
+`proxy.py`/`common.py`: messages, tool_calls, tool results, `tools`, `tool_choice`, `response_format`, `stop`; ASCII
+chars/4, every non-ASCII char = 1 token) and `Budget` tracks one HTTP request (`Budget.for_kind("message"|"answer"|"act")`).
+
+| Limit (constants in `budgets.py`, each with its source) | `/message` | `/answer` | `/act` |
+|---|---|---|---|
+| model calls | 2 | 2 | 12 |
+| total input tokens (we spend <= 97%: `TOTAL_MARGIN`) | 10,000 | 4,000 | 60,000 |
+| per call input cap (we build to <= 96% = 7,680: `PER_CALL_MARGIN`) | 8,000 | 8,000 | 8,000 |
+| harness HTTP timeout -> our deadline (`DEADLINE_MARGIN_S`) | 30 s -> 25 s | 30 s -> 25 s | 90 s -> 80 s |
+| output tokens | `max_tokens` clamped to 4,096 (`MAX_OUTPUT_TOKENS`) | | |
+
+1. Start a `sessions` row; log system + user turns; build `messages`. `/message` creates its own `Budget` too (no model
+   call is made yet; the memory layer must use `agent.guarded_call` so all its calls share it).
+2. Loop: if `Budget.stop_reason()` (no calls left / `< 3 s` left / no tokens left) -> stop with status
+   `budget_exhausted_<calls|time|tokens>`.
+3. Tool-enabled step: allowed only if >= 2 calls remain, > 12 s remain, and the request fits under
+   `min(7,680, tokens_left - WRAPUP_RESERVE_TOKENS)` (reserve 2,500, so a final no-tools wrap-up always fits). The
+   fit (`budgets.fit_to_cap`) shrinks the oldest tool results (1200/500/150/0 chars), then drops the oldest tool
+   exchanges, then truncates the user/system text. Otherwise tools are taken away for good and a
+   "Out of budget: give your final reply now" message is appended (a forced wrap-up).
+4. `agent.guarded_call` is the only way to call the model: check -> fit -> charge (estimate, BEFORE sending) -> send.
+   A request that cannot fit even without tools is never sent: the reply is the best partial text, else a fixed fallback;
+   status `budget_exhausted_<tokens|per_call|...>`. A forced wrap-up that gets a reply also reports `budget_exhausted_*`.
+5. `memory.llm_chat` retries (reasoning-field 400 fallback, empty `finish_reason=length` reply) are charged to the
+   budget with `try_charge` and skipped when unaffordable. `usage["calls"]` / `Budget.calls` equal the HTTP calls made.
+6. No tool calls: that content is the final reply. An empty reply is nudged once if the budget still allows
+   ("Your last reply was empty. Reply now."); still empty gives status `empty_reply`.
+7. Tool calls: arguments are JSON-parsed (bad JSON gives an error result, no crash), each is run via
+   `client.call_tool` (timeout `min(30, time left)`; skipped as "out of time" when < 1 s is left), logged, fed back
+   to the model (`TOOL_RESULT_CHARS` = 3000 chars; the DB keeps the full text).
+8. On exit without a final reply: `/act` returns an honest "Stopped early (status) ... steps
+   completed" message listing up to 8 successful calls; `/answer` returns the last text or `"I don't know."`.
+9. Persistence: `sessions.meta_json` gets `model_calls`, `est_input_tokens`, `elapsed_s`, `budget_status` and a full
+   `budget` snapshot; each assistant `turns` row has the provider's `prompt_tokens` and our `est_prompt_tokens`
+   (column only exists in fresh DBs; an old DB file keeps working without it).
+
+**Errors:** any exception from the LLM ends the loop with status `llm_error_<http status>` (413 input
+cap, 429 budget, 502 for 200+`{"error"}` bodies) or `llm_error_<ExceptionType>` (e.g. timeouts). There
+is no retry of the failed call; the partial reply logic above still returns something. DB failures
+are swallowed (`_db`) so logging never breaks a request. With the guard a 413/429 should not happen.
+
+**`trace` returned to the caller** (max 50 entries):
+
+```json
+{"type": "tool_call", "step": 3, "tool": "<tool_name>", "args": {}, "result": "<=300 chars", "is_error": false}
+{"type": "error", "step": 2, "note": "model call failed: LLMError 429"}
+{"type": "stop", "reason": "max_calls|deadline|llm_error_...|empty_reply|partial"}
+```
+
+`/answer` returns `{"answer", "evidence": [], "trace"}`; `/act` returns `{"reply", "trace"}`.
+If `list_tools` fails, `/act` does nothing, returns an apologetic reply, and logs status `tools_unreachable`.
+
+## 3. Tools / MCP (`mcp_client.WorldClient`)
+
+- One `WorldClient(mcp_url, tools_url)` per `/act` (tools only work during `/act`).
+- Discovery: MCP `initialize` (protocol `2025-06-18`), `notifications/initialized` (failure ignored),
+  then `tools/list`. Responses may be JSON or SSE; `Mcp-Session-Id` is kept. MCP tools are converted to
+  OpenAI function definitions (`name`, `description`, `inputSchema` -> `parameters`).
+- Calls: MCP `tools/call`; text parts are joined (else `structuredContent`); `isError` becomes `is_error`.
+- Fallback: if there is no `mcp_url`, or MCP fails, the client switches to plain HTTP for the rest of
+  the session: `GET {tools_url}` to list, `POST {tools_url}/<name>` to call (errors arrive as 400 `{"error"}`).
+  The mode in use is logged in session meta (`tool_mode`, `n_tools`).
+- A MCP call **timeout** is not retried (it may have executed); any other MCP failure falls back to HTTP.
+- Optional apps filter: `list_tools(apps="slack,calendar")` (MCP `tools/list` params `{"apps": ...}` or
+  `?apps=` on the HTTP URL). `MemorySystem.act` currently calls it with no filter, so all tools are sent.
+
+## 4. Observability: SQLite (`db.py`) + JSONL events (`trace.py`) + inspector (`scripts/inspect_trace.py`)
+
+Goal: see exactly what the model saw and said on EVERY call. Pure instrumentation (no extra model calls, no change
+to prompts, budgets or behaviour). Every trace write is wrapped in try/except (one-line `[trace] ... failed` warning
+on stderr, once per distinct error); the API key / `Authorization` header is never logged (request BODIES only).
+Env: `HARNESS_DB` (default `./state/harness.db`, WAL), `TRACE` (default on; `TRACE=0` turns off the JSONL AND the new
+tables below), `TRACE_DIR` (default `./state/traces`). `state/` is git-ignored. Measured overhead: <1 ms per `/act`.
+
+**Where it is hooked:** `MemorySystem.reset/add_message/answer/act` are wrapped by `@_traced` (memory.py): they write an
+`http_requests` row + `http_request`/`http_response` events, recording `now` (= `latest_ts`, the "Current time"
+used). `memory.llm_chat` writes one `llm_calls` row per HTTP attempt (retries included, also when the call raises).
+`agent.guarded_call` supplies `call_idx` and the budget snapshot BEFORE the call; `agent.run_agent` emits
+`session_start`, `tool_call`, `tool_result` (full text, latency, transport `mcp`/`http`), `budget` and `session_end`.
+Per-request context is thread-local (`trace.ctx()`), so concurrent requests do not mix. A custom `llm_fn` that bypasses
+`memory.llm_chat` is not traced at the HTTP-attempt level (only its tool/budget/session events appear).
+
+**SQLite tables** (`CREATE TABLE IF NOT EXISTS`; old DB files keep working: new nullable columns are added with
+`ALTER TABLE` in a try/except):
+
+| Table | Key columns |
+|---|---|
+| `runs` | `id`, `started_ts` |
+| `sessions` | `id`, `run_id`, `kind` (`act`/`answer`), `request_text`, `status`, `final_reply`, `meta_json`, `started_ts`, `ended_ts`, **`http_request_id`** (new, nullable) |
+| `turns` | `session_id`, `idx`, `role`, `content`, `model`, `prompt_tokens`, `completion_tokens`, `est_prompt_tokens` |
+| `tool_calls` | `session_id`, `turn_id`, `call_id`, `name`, `arguments_json` |
+| `tool_results` | `tool_call_id`, `result_text` (full), `is_error`, `latency_ms`, **`transport`** (new, nullable: `mcp`/`http` actually used) |
+| `messages` | `run_id`, `msg_id`, `ts`, `type`, `raw_json` (raw `/message` payloads) |
+| **`llm_calls`** | `run_id`, `session_id`, `http_request_id`, `call_idx` (per session), `attempt` (>1 = retry inside `llm_chat`), `retry_reason` (`reasoning_param_rejected`, `empty_reply_finish_length`), `started_ts`, `latency_ms`, `model`, `request_json` (the exact body sent, minus `tools`), `response_json` (whole raw provider response: `choices[0].message` incl. `content`/`tool_calls`/`reasoning`, `finish_reason`, `usage`), `est_input_tokens` (budgets estimator), `prompt_tokens`/`completion_tokens` (provider), `finish_reason`, `tools_hash`, `tools_count`, `budget_json` (snapshot BEFORE the call: calls, tokens charged/limit, seconds), `error_json` (type, HTTP status, body) |
+| **`tool_schemas`** | `hash` (PK, sha1[:12] of the tools array), `json` (stored once; join via `llm_calls.tools_hash`) |
+| **`http_requests`** | `run_id`, `session_id`, `endpoint` (`reset`/`message`/`answer`/`act`), `started_ts`, `latency_ms`, `now_ts`, `request_json`, `response_json` (trimmed to 20k chars), `status` (`200`, or `500` if the method raised) |
+
+`/reset` calls `db.new_run()`: a new `runs` row; old rows stay (the `/reset` http row belongs to the NEW run). If `/reset`
+is never called, a run is created lazily on first use (and a fresh one on every process restart).
+
+**JSONL** `<TRACE_DIR>/run_<run_id>.jsonl` (`run_0` before any run exists): one flushed JSON object per line with
+`ts` (ISO, ms), `t_unix`, `run_id`, `session_id`, `event` + payload. Events: `http_request`, `http_response`,
+`session_start`, `llm_call` (same content as the table row, plus the request/response objects, `budget_before`,
+`now`; the full `tools` array is inlined only on the FIRST `llm_call` of a session, later calls carry just
+`tools_hash`), `llm_retry_skipped`, `tool_call`, `tool_result`, `budget` (snapshot after each model call, or
+`blocked` when the guard refused one), `session_end` (status, reply, totals). `tail -f state/traces/run_*.jsonl`
+works live. Rough size: ~1 MB DB + ~1 MB JSONL for one full persona_a run.
+
+**Inspector** (stdlib; reads `HARNESS_DB` or `--db`, works while the server runs and on a copied DB; `--db` may go
+before or after the sub-command):
+
+```bash
+python3 scripts/inspect_trace.py list --kind act                                   # one line per session (llm/tool counts, tokens est/provider, 'now')
+python3 scripts/inspect_trace.py show 25 [--full] [--no-tools-schema]              # exact prompt, output, tool results, tokens, budget per call
+python3 scripts/inspect_trace.py join --graded runs/try1/graded.jsonl              # eval item -> session (low score -> `show <session>`)
+python3 scripts/inspect_trace.py summary [--run N]                                 # latency p50/p95, tokens est vs provider, tool histogram, retries, finish_reasons
+python3 scripts/inspect_trace.py runs                                              # runs with counts;  also: export <id> --out s.md
+```
+
+Old-style raw queries still work:
+
+```bash
+sqlite3 state/harness.db "SELECT id, run_id, kind, status, json_extract(meta_json,'$.model_calls') calls, substr(request_text,1,60) FROM sessions ORDER BY id DESC LIMIT 20;"
+sqlite3 state/harness.db "SELECT session_id, call_idx, attempt, latency_ms, est_input_tokens, prompt_tokens, finish_reason FROM llm_calls ORDER BY id DESC LIMIT 20;"
+sqlite3 state/harness.db "SELECT c.name, c.arguments_json, r.is_error, r.latency_ms, r.transport, substr(r.result_text,1,150) FROM tool_calls c LEFT JOIN tool_results r ON r.tool_call_id=c.id WHERE c.session_id=1 ORDER BY c.id;"
+```
+
+## 5. Run it
+
+Local dev loop (README section 7; three terminals, from the repo root):
+
+```bash
+python3 -m world.server --port 8800 --persona data/dev/persona_a --date 2026-11-03   # A: mock world
+python3 server.py                                                                      # B: your system (:8000, reads .env)
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
+    --world auto --judge offline --out runs/try1                                       # C: harness (summary in runs/try1/summary.md)
+```
+
+Docker: `docker compose up --build`. `Dockerfile` and `docker-compose.yml` are organiser-provided and
+must not be edited (extra services go in `compose.extra.yml`). `PORT` only changes the **host** port
+(`${PORT:-8000}:8000`); the container always listens on 8000. SQLite lives inside the container
+(`/app/state/harness.db`), so it starts empty after `docker compose down` + `up`.
+
+## 6. Where the memory layer plugs in (`grep -n "TODO(memory layer)" memory.py`)
+
+The memory DESIGN is the participant's decision (AGENTS.md rule); this doc does not propose one.
+
+| Hook (`memory.py`) | Receives / expected to do |
+|---|---|
+| `MemorySystem.reset()` | no args; clear in-memory stores/indexes (the DB run is already rotated) |
+| `MemorySystem.add_message(message)` | one raw message dict (`id`, `ts`, `type`, ...), in order; extract/update/forget memory; budget per `/message`: <=2 model calls, 10k input tokens (SPEC) |
+| `MemorySystem.answer(question)` | question string; retrieve memories (<=4,000 input tokens total per SPEC), add to the `user` content, return `{"answer", "evidence": [{"message_id","text"}], "trace"}` (evidence is currently `[]`) |
+| `MemorySystem.act(request, world)` | request string + `{"mcp_url","tools_url"}`; inject retrieved memory (commitments, standing preferences, forgotten items) into the system/user content before `agent.run_agent` |
+
+## 7. Known limitations / risks
+
+- Proxy limits are enforced client-side (`budgets.py`) and were verified through `harness/proxy.py` (full persona_a
+  run: 0 rejections; heavy `/act`: stopped at `budget_exhausted_tokens`, 0 rejections). The gateway's enforced metric is its
+  estimate; the provider's real `prompt_tokens` ran up to ~1.34x that estimate (the gateway only withholds at 2x the cap).
+- All 29 tool schemas (~2.4k tokens) are sent on every `/act` model call (no apps filter used).
+- After an MCP->HTTP fallback a tool write that failed non-timeout on MCP could in theory be executed twice.
+- Assistant turns that carry tool calls are stored with empty `content`; the arguments are only in the
+  `tool_calls` table (`arguments_json`).
+- Model-call failures (413/429/timeout) are not retried; the request ends with a partial reply.
+
+**Observed on the practice persona (persona_a):** `scripts/smoke_test.py` 17/17 passes; the harness with
+the offline judge scored about 32.2 (questions about 8.8 since there is no memory, actions about 67; 6 of 8
+jobs passed all hard checks); `/act` jobs took about 2-19 s and 2-9 model calls.
