@@ -24,10 +24,29 @@ import budgets
 import db
 import trace as obs   # (a local variable named `trace` exists in run_agent)
 from mcp_client import WorldClient
-from prompts import EMPTY_NUDGE, could_not_finish, stopped_early
+from prompts import DECIDE_NUDGE, EMPTY_NUDGE, could_not_finish, stopped_early
 
 TOOL_RESULT_CHARS = 3000      # what is fed back to the model (DB keeps the full text)
 TRACE_RESULT_CHARS = 300
+
+# "Decide now" guard (ONE place for its thresholds): when a request has used >= this fraction of its model calls OR of
+# its input tokens (the nominal Budget limits) and no write has succeeded yet, ONE short user message asks the model to
+# act or to stop and say what is missing. General: it knows nothing about any job.
+NUDGE_AT_CALLS_FRACTION = 0.6
+NUDGE_AT_TOKENS_FRACTION = 0.6
+# The world's tool list carries no read/write annotations (only name/description/inputSchema), so writes are
+# recognised by a word of the tool name ("calendar_create_event" -> create). Every world write is irreversible.
+WRITE_WORDS = frozenset({"create", "send", "schedule", "update", "respond", "delete", "cancel", "post", "add", "set",
+                         "reply", "comment", "complete", "remove", "forward", "edit", "write"})
+
+
+def is_write_tool(name: str) -> bool:
+    return any(w in WRITE_WORDS for w in (name or "").lower().split("_"))
+
+
+def _budget_low(budget: budgets.Budget) -> bool:
+    return (budget.calls >= NUDGE_AT_CALLS_FRACTION * budget.max_calls
+            or budget.tokens >= NUDGE_AT_TOKENS_FRACTION * budget.max_tokens)
 
 
 def _log(msg: str) -> None:
@@ -131,6 +150,8 @@ def run_agent(kind: str, request_text: str, system_prompt: str, user_content: st
     final = None
     status = "ok"
     nudged = False
+    wrote = False                    # a write tool succeeded in this session
+    decide = None                    # decide-now guard record (None = never triggered)
     wrapup_added = False
     tools_off = not tools            # sticky: once we had to wrap up, tools never come back
     steps = 0
@@ -148,6 +169,21 @@ def run_agent(kind: str, request_text: str, system_prompt: str, user_content: st
         try:
             res = None
             if not tools_off:
+                if decide is None and not wrote and _budget_low(budget):
+                    # Decide-now guard: once per session, never after a write, never on the wrap-up call. Its tokens
+                    # are charged like any message (they ride in `messages`); skipped if the request would not fit.
+                    cand = {"role": "user", "content": DECIDE_NUDGE}
+                    trial = copy.deepcopy(messages) + [cand]
+                    fits = (budgets.fit_to_cap(trial, tools, budget.call_cap(budgets.WRAPUP_RESERVE_TOKENS))
+                            and trial[:2] == messages[:2])     # never at the price of truncating system/user text
+                    decide = {"fired": fits, "at_call": budget.calls + 1, "calls_used": budget.calls,
+                              "tokens_used": budget.tokens, "tokens": budgets.approx_tokens(DECIDE_NUDGE)}
+                    obs.emit("decide_nudge", **decide, note=None if fits else "skipped: does not fit the budget")
+                    if fits:
+                        messages.append(cand)
+                        if sid:
+                            _db(db.add_turn, sid, idx, "user", DECIDE_NUDGE)
+                        idx += 1
                 try:
                     res = guarded_call(budget, messages, tools, llm_fn, reserve=budgets.WRAPUP_RESERVE_TOKENS,
                                        max_tokens=max_tokens, temperature=temperature)
@@ -238,6 +274,7 @@ def run_agent(kind: str, request_text: str, system_prompt: str, user_content: st
                           "result": _clip(text, TRACE_RESULT_CHARS), "is_error": is_err})
             if not is_err:
                 actions.append(f"{name}({json.dumps(args, ensure_ascii=False)[:120]})")
+                wrote = wrote or is_write_tool(name)
 
     if not final:
         # Best partial reply: last assistant text, else an honest summary of what happened.
@@ -264,7 +301,8 @@ def run_agent(kind: str, request_text: str, system_prompt: str, user_content: st
     if sid:
         _db(db.end_session, sid, status, final, {**(meta or {}), "model_calls": budget.calls,
                                                   "est_input_tokens": budget.tokens, "elapsed_s": elapsed,
-                                                  "budget_status": budget.status, "budget": bsnap})
+                                                  "budget_status": budget.status, "budget": bsnap,
+                                                  "decide_nudge": decide})
     obs.session_end(sid, status, final, model_calls=budget.calls, est_input_tokens=budget.tokens, elapsed_s=elapsed,
                     budget=bsnap, steps=steps)
     return {"reply": final, "trace": trace[:50], "status": status, "session_id": sid,

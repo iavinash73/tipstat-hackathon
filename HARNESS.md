@@ -20,7 +20,8 @@ every model/tool step of /answer and /act is logged to SQLite (db.py) + JSONL (t
 | File | Responsibility |
 |---|---|
 | `server.py` | Provided HTTP wrapper (stdlib `ThreadingHTTPServer`); loads `.env` (never overrides set vars); `MEMORY_IMPL=module:Class` (default `memory:MemorySystem`); `PORT` (default 8000); `/health`; 500 + JSON on exceptions |
-| `memory.py` | `MemorySystem` (reset/add_message/answer/act), prompts `ACT_SYSTEM`/`ANSWER_SYSTEM`, `llm_chat()` (the single LLM entry point) and `llm()` |
+| `prompts.py` | all prompt text (`ACT_SYSTEM`, `ANSWER_SYSTEM`, loop/fallback messages) + the deterministic `now_block()` |
+| `memory.py` | `MemorySystem` (reset/add_message/answer/act), `llm_chat()` (the single LLM entry point) and `llm()` |
 | `agent.py` | `run_agent()`: ReAct / function-calling loop, `guarded_call()` (budget check/fit/charge before every model call), trace building. Never raises |
 | `mcp_client.py` | `WorldClient`: MCP over streamable HTTP (JSON-RPC via urllib) with fallback to plain HTTP `tools_url` |
 | `budgets.py` | gateway-exact token counter, per-request `Budget`, `fit_to_cap`, all limit constants |
@@ -60,6 +61,14 @@ chars/4, every non-ASCII char = 1 token) and `Budget` tracks one HTTP request (`
    fit (`budgets.fit_to_cap`) shrinks the oldest tool results (1200/500/150/0 chars), then drops the oldest tool
    exchanges, then truncates the user/system text. Otherwise tools are taken away for good and a
    "Out of budget: give your final reply now" message is appended (a forced wrap-up).
+   **Decide-now guard** (`agent.NUDGE_AT_CALLS_FRACTION` / `NUDGE_AT_TOKENS_FRACTION`, both 0.6, `prompts.DECIDE_NUDGE`):
+   before a tool-enabled call, if the request has used >= 60% of its model calls OR input tokens and no write tool has
+   succeeded yet, ONE user message is appended ("Budget is running low. Decide now: ... act or answer; if not, stop
+   searching and end with exactly what is missing."). Once per session; never after a write, never on the wrap-up call
+   (tools off); skipped if the request would not fit under the cap without truncating system/user text. Its tokens are
+   charged like any message (it sits in `messages`). Writes are recognised by tool-name word (`agent.WRITE_WORDS`,
+   `is_write_tool`) because the world's `tools/list` has no read/write annotations. Trace: `decide_nudge` JSONL event
+   and `sessions.meta_json.decide_nudge` (`null` = never triggered; `{"fired": bool, "at_call", "calls_used", ...}`).
 4. `agent.guarded_call` is the only way to call the model: check -> fit -> charge (estimate, BEFORE sending) -> send.
    A request that cannot fit even without tools is never sent: the reply is the best partial text, else a fixed fallback;
    status `budget_exhausted_<tokens|per_call|...>`. A forced wrap-up that gets a reply also reports `budget_exhausted_*`.
@@ -91,6 +100,23 @@ are swallowed (`_db`) so logging never breaks a request. With the guard a 413/42
 
 `/answer` returns `{"answer", "evidence": [], "trace"}`; `/act` returns `{"reply", "trace"}`.
 If `list_tools` fails, `/act` does nothing, returns an apologetic reply, and logs status `tools_unreachable`.
+
+### Prompts (`prompts.py`)
+
+- All prompt text lives in `prompts.py` (one comment per design decision); `memory.py` only builds the user turn via
+  `prompts.user_turn()`; `agent.py` imports the loop/fallback messages. `budgets.WRAPUP_PROMPT` is unchanged.
+- `ACT_SYSTEM` (~410 tokens, measure with `budgets.approx_tokens`) is persona-agnostic and holds only cross-tool
+  workflow guidance (tool descriptions are already sent as schemas): resolve people first, look before write, update
+  instead of duplicate, targeted/batched searches. The world has no undo/delete, so every write is treated as
+  irreversible: confirm the recipient/target and that nothing found contradicts or forbids the request (cancelled or
+  changed plans, preferences, the hour); the user's own statements are authoritative (no confirming or proof-hunting);
+  a detail that changes the outcome (who/when/what/where) must come from the user, a tool result or a preference, else
+  it is not invented: do the fully determined parts and say exactly what is missing (defaults only for details that
+  do not change the outcome, stated). Never claim success without a tool result; concise report. No names, hours or
+  answers of any practice persona.
+- "Now" is computed in code: `now_block(latest_ts)` renders weekday, date, time, part of day, UTC offset, the next 9 days
+  by weekday and the Mon-Sun weeks (~60 tokens; empty if the timestamp is missing or unparseable). It prefixes both the
+  `/act` and `/answer` user turns. `ANSWER_SYSTEM` is a placeholder: abstain unless the question or "now" settles it.
 
 ## 3. Tools / MCP (`mcp_client.WorldClient`)
 
