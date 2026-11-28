@@ -44,6 +44,15 @@ def _iso(t: float) -> str:
     return datetime.fromtimestamp(t).astimezone().isoformat(timespec="milliseconds")
 
 
+def _red_obj(o):
+    """Safety phase: scrub-term spans in event strings become '[withheld]' (no-op until something was forgotten)."""
+    try:
+        import safety
+        return safety.redact_obj(o) if safety.active() else o
+    except Exception:
+        return o
+
+
 def emit(event: str, **fields) -> None:
     if not enabled():
         return
@@ -52,7 +61,7 @@ def emit(event: str, **fields) -> None:
         now, c = time.time(), ctx()
         run = db.peek_run()
         rec = {"ts": _iso(now), "t_unix": round(now, 3), "run_id": run,
-               "session_id": fields.pop("session_id", c.get("session_id")), "event": event, **fields}
+               "session_id": fields.pop("session_id", c.get("session_id")), "event": event, **_red_obj(fields)}
         line = json.dumps(rec, ensure_ascii=False, default=str)
         path = os.path.join(os.environ.get("TRACE_DIR", "./state/traces"), f"run_{run or 0}.jsonl")
         with _LOCK:

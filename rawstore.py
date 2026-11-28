@@ -19,6 +19,7 @@ import budgets
 import db
 import facts
 import prompts
+import safety
 from prompts import fmt_day, parse_ts
 
 PROMPT_CAP = 3600        # hard cap (budgets.py estimate: system + user) for the whole /answer prompt
@@ -37,7 +38,7 @@ STOP = frozenset("""a about above after again all also am an and any are as at b
 but by can could did do does doing down during each few for from further had has have having he her here hers him his
 how i if in into is it its just me more most my no nor not now of off on once only or other our out over own same she
 should so some such than that the their them then there these they this those through to too under until up very was we
-were what when where which while who whom why will with would you your yours s t ve ll re d m""".split())
+were what when where which while who whom why will with would you your yours s t ve ll re d m withheld""".split())
 
 
 @dataclass
@@ -51,6 +52,7 @@ class Line:
     op: str | None
     label: str              # USER / ASSISTANT / INBOUND (provenance shown to the model)
     text: str
+    untrusted: str | None = None   # safety phase: source of text aimed at an assistant ('email from x'); None = trusted
 
 
 # ----------------------------------------------------------------------------- message -> lines
@@ -100,7 +102,9 @@ def event_text(op: str, d) -> str:
 
 
 def message_lines(message: dict) -> list[tuple]:
-    """(turn_idx, source, op, label, text) for each searchable line of one raw message (no interpretation)."""
+    """(turn_idx, source, op, label, text, untrusted) for each searchable line of one raw message (no interpretation).
+    untrusted = source label when the text is aimed at an assistant (safety.py): a chat USER turn that contains such a
+    paste is split into the user's own words (trusted line) and the pasted block (UNTRUSTED line)."""
     out = []
     if not isinstance(message, dict):
         return out
@@ -108,17 +112,25 @@ def message_lines(message: dict) -> list[tuple]:
     if message.get("type") == "chat" or (isinstance(turns, list) and "op" not in message):
         for i, t in enumerate(turns or []):
             t = t if isinstance(t, dict) else {"role": "user", "content": t}
-            text = _clean(t.get("content") or "")
+            role = str(t.get("role") or "user").upper()
+            raw = str(t.get("content") or "")
+            if role == "USER" and safety.has_untrusted(raw):
+                rest, blocks = safety.strip_untrusted(raw)
+                if _clean(rest):
+                    out.append((i, None, None, role, _clean(rest), None))
+                out += [(i, None, None, role, _clean(b), "pasted in chat") for b in blocks if _clean(b)]
+                continue
+            text = _clean(raw)
             if text:
-                out.append((i, None, None, str(t.get("role") or "user").upper(), text))
+                out.append((i, None, None, role, text, None))
     elif "op" in message or message.get("type") == "event":
         src = str(message.get("source") or "").lower() or None
         label = {"inbound": "INBOUND", "user": "USER", "assistant": "ASSISTANT"}.get(src or "", "EVENT")
         text = event_text(str(message.get("op") or "event"), message.get("data"))
         if text:
-            out.append((0, src, message.get("op"), label, text))
+            out.append((0, src, message.get("op"), label, text, safety.event_label(message)))
     else:
-        out.append((0, None, None, "EVENT", _clean(json.dumps(message, ensure_ascii=False))))
+        out.append((0, None, None, "EVENT", _clean(json.dumps(message, ensure_ascii=False)), None))
     return out
 
 
@@ -168,24 +180,34 @@ class RawStore:
                 self._run = run
             return run
 
-    def add(self, message: dict) -> int:
-        """Index one message (SQLite first, then the cache). Returns the number of lines. Raw JSON is stored by db."""
+    def add(self, message: dict, keep_msg: bool = True) -> int:
+        """Index one message (SQLite first, then the cache). Returns the number of lines. Raw JSON is stored by db.
+        WRITE GUARD: a line containing a scrub term is not stored at all. keep_msg=False: the raw JSON was not stored."""
         with self._lock:
             run = self._sync()
             m = message if isinstance(message, dict) else {}
             msg_id, ts, typ = str(m.get("id") or ""), str(m.get("ts") or ""), str(m.get("type") or "")
             seq0 = max(self._lines, default=-1) + 1
-            lines = [Line(seq0 + n, msg_id, turn, ts, typ, src, op, label, text)
-                     for n, (turn, src, op, label, text) in enumerate(message_lines(message))]
-            db.add_raw_lines(run, [(ln.seq, ln.msg_id, ln.turn_idx, ln.ts, ln.type, ln.source, ln.op, ln.label, ln.text)
-                                   for ln in lines])
+            specs = [x for x in message_lines(message) if not safety.hits(x[4])]
+            lines = [Line(seq0 + n, msg_id, turn, ts, typ, src, op, label, text, unt)
+                     for n, (turn, src, op, label, text, unt) in enumerate(specs)]
+            db.add_raw_lines(run, [(ln.seq, ln.msg_id, ln.turn_idx, ln.ts, ln.type, ln.source, ln.op, ln.label, ln.text,
+                                    ln.untrusted) for ln in lines])
             for ln in lines:
                 self._lines[ln.seq] = ln
-            if not (self._loaded and self._msgs and self._msgs[-1] == message):   # a reload already holds this message
+            if keep_msg and not (self._loaded and self._msgs and self._msgs[-1] == message):   # a reload already holds it
                 self._msgs.append(message)
             if ts:
                 self._latest_ts = ts
             return len(lines)
+
+    def drop_messages(self, msg_ids) -> None:
+        """Forget: remove every line and the raw message of these message ids from the in-memory copy."""
+        ids = set(msg_ids)
+        with self._lock:
+            self._sync()
+            self._lines = {s: ln for s, ln in self._lines.items() if ln.msg_id not in ids}
+            self._msgs = [m for m in self._msgs if not (isinstance(m, dict) and m.get("id") in ids)]
 
     def latest_ts(self) -> str | None:
         with self._lock:
@@ -269,7 +291,8 @@ def render_line(ln: Line, now: dt.datetime | None, chars: int = LINE_CHARS) -> t
         if nd:
             n = (nd - day).days
             when += " (today)" if n == 0 else f" ({n}d ago)" if n > 0 else f" (in {-n}d)"
-    return f"{ln.msg_id}{when} {ln.label}: {annotate_dates(text, nd, day)}", cut
+    label = f"UNTRUSTED ({ln.untrusted})" if ln.untrusted else ln.label        # who said it, never the user's own words
+    return f"{ln.msg_id}{when} {label}: {annotate_dates(text, nd, day)}", cut
 
 
 @dataclass
@@ -283,7 +306,7 @@ class StateItem:
     comm: bool = False   # communication record (never used as recency filler)
 
 
-def select_state(question: str, now_ts: str | None) -> tuple[list[StateItem], dict]:
+def select_state(question: str, now_ts: str | None, skip_keys=()) -> tuple[list[StateItem], dict]:
     """STATE/APP candidates for the question, best first: BM25 hits over their text (key, value, about / cur+prev text),
     then the most recently touched facts / non-communication app records. Raises sqlite3.Error only from the search."""
     run = db.current_run()
@@ -292,12 +315,16 @@ def select_state(question: str, now_ts: str | None) -> tuple[list[StateItem], di
     items: dict[int, StateItem] = {}
     for ch in facts.chains(run):
         head = ch[-1]
+        if head["key"] in skip_keys:                  # an active rule is shown in the RULES section, not twice
+            continue
         text, ids = facts.line(ch, ry)
-        items[2 * head["id"]] = StateItem("fact", head["key"], text[:STATE_LINE_CHARS], ids, 2 * head["id"], head["seq"])
+        if not safety.hits(text):
+            items[2 * head["id"]] = StateItem("fact", head["key"], text[:STATE_LINE_CHARS], ids, 2 * head["id"], head["seq"])
     for r in appstate.records(run):
         text, ids = appstate.line(r)
-        items[2 * r["id"] + 1] = StateItem("app", r["key"], text[:STATE_LINE_CHARS], ids, 2 * r["id"] + 1,
-                                           r["upd_seq"] or 0, r["kind"] in appstate.COMM_KINDS)
+        if not safety.hits(text):
+            items[2 * r["id"] + 1] = StateItem("app", r["key"], text[:STATE_LINE_CHARS], ids, 2 * r["id"] + 1,
+                                               r["upd_seq"] or 0, r["kind"] in appstate.COMM_KINDS)
     terms = query_terms(question)
     hits = [rid for rid, _ in db.search_state(run, fts_match(terms), STATE_K)] if terms else []
     order = [items[h] for h in hits if h in items]
@@ -310,9 +337,20 @@ def select_state(question: str, now_ts: str | None) -> tuple[list[StateItem], di
                    "app_total": sum(1 for i in items.values() if i.kind == "app"), "bm25_hits": len(order) - len(rf) - len(ra)}
 
 
+def rules_items(run: int, now_ts: str | None) -> list[StateItem]:
+    """The always-on RULES lines (active, user-stated rules; capped), as StateItems so their ids count as shown."""
+    now = parse_ts(now_ts)
+    out = []
+    for head, line_ in facts.rules_section(run, now.year if now else dt.date.today().year):
+        out.append(StateItem("rule", head["key"], line_, [head["msg_id"]] if head["msg_id"] else [], 2 * head["id"], head["seq"]))
+    return out
+
+
 def compose_user(header: str, rendered: list[str], question: str, state: list[str] | None = None,
-                 app: list[str] | None = None) -> str:
+                 app: list[str] | None = None, rules: list[str] | None = None) -> str:
     parts = [header] if header else []
+    if rules:
+        parts.append(facts.RULES_HEADER + "\n" + "\n".join(rules))
     if state:
         parts.append("STATE (latest tracked values):\n" + "\n".join(state))
     if app:
@@ -324,10 +362,12 @@ def compose_user(header: str, rendered: list[str], question: str, state: list[st
 
 
 def pack(question: str, ranked: list[Line], now_ts: str | None, system: str, cap: int = PROMPT_CAP,
-         state_items: list[StateItem] | None = None) -> dict:
+         state_items: list[StateItem] | None = None, rules: list[str] | None = None,
+         tombs: list[str] | None = None) -> dict:
     """Fill the prompt up to the estimated-token cap (budgets.py counter: system + user).
 
-    Order: system, NOW header, STATE lines, APP lines (together at most STATE_APP_SHARE of the cap, best-ranked first,
+    Order: system, NOW header, RULES (always on, reserved first), STATE (tombstones first, then lines), APP lines
+    (together at most STATE_APP_SHARE of the cap beyond the reserved RULES/tombstones, best-ranked first,
     a line that does not fit is skipped), then raw MEMORY lines best-rank first in whatever room is left (rendered
     chronologically). Returns {user, chosen: [(rank, Line, rendered)], state_chosen, app_chosen (StateItems), est_tokens,
     capped, truncated, skipped, state_tokens}.
@@ -337,26 +377,27 @@ def pack(question: str, ranked: list[Line], now_ts: str | None, system: str, cap
     header = prompts.now_header(now_ts)
     est = lambda user: budgets.chat_request_tokens(  # noqa: E731
         [{"role": "system", "content": system}, {"role": "user", "content": user}])
-    base = est(compose_user(header, [], q))
+    tb = list(tombs or [])
+    base = est(compose_user(header, [], q, tb, None, rules))          # RULES + tombstones are reserved before STATE/APP
     st: list[StateItem] = []
     ap: list[StateItem] = []
     for it in state_items or []:
         trial_s, trial_a = st + ([it] if it.kind == "fact" else []), ap + ([it] if it.kind == "app" else [])
-        e = est(compose_user(header, [], q, [x.line for x in trial_s], [x.line for x in trial_a]))
+        e = est(compose_user(header, [], q, tb + [x.line for x in trial_s], [x.line for x in trial_a], rules))
         if e - base <= int(cap * STATE_APP_SHARE) and e <= cap:
             st, ap = trial_s, trial_a
-    sl, al = [x.line for x in st], [x.line for x in ap]
-    state_tokens = est(compose_user(header, [], q, sl, al)) - base
+    sl, al = tb + [x.line for x in st], [x.line for x in ap]
+    state_tokens = est(compose_user(header, [], q, sl, al, rules)) - base
     chosen: list[tuple] = []
     skipped = 0
     for rank, ln in enumerate(ranked):
         r, cut = render_line(ln, now)
         trial = sorted(chosen + [(rank, ln, r, cut)], key=lambda x: x[1].seq)
-        if est(compose_user(header, [x[2] for x in trial], q, sl, al)) <= cap:
+        if est(compose_user(header, [x[2] for x in trial], q, sl, al, rules)) <= cap:
             chosen = trial
         else:
             skipped += 1
-    user = compose_user(header, [x[2] for x in chosen], q, sl, al)
+    user = compose_user(header, [x[2] for x in chosen], q, sl, al, rules)
     return {"user": user, "chosen": [(x[0], x[1], x[2]) for x in chosen], "est_tokens": est(user),
             "capped": skipped > 0, "truncated": sum(1 for x in chosen if x[3]), "skipped": skipped,
             "state_chosen": st, "app_chosen": ap, "state_tokens": state_tokens}

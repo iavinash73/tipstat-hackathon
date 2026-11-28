@@ -291,3 +291,33 @@ messages stream in (both inside `/message`, both never raise; the raw line of ph
   the ids shown in the prompt (STATE/APP lines carry real message ids). Trace: a `state` entry (ids, counts, tokens).
 - `/act` is unchanged. `/reset` deletes the facts / app records / `state_fts` rows of all earlier runs. Old DB files migrate
   (new tables only). Known gaps: see the report that came with this change (forget requests, no pasted-text handling, ...).
+
+## 10. Safety phase: forget, scrub terms, untrusted text, rules (`safety.py`)
+
+Enforced in code (prompts only help). Design is the participant's; `safety.py` holds all of it so it can be reviewed in one place.
+
+- **Forget** (`safety.is_forget_request`, chat USER turns only, before extraction): ONE scope call (`prompts.FORGET_SYSTEM`) sees the
+  request + ~15 BM25 raw lines + facts + app records, each with an id (+ the 3 most recent prior messages, always: "forget that"
+  has no topic words) and returns `{"msg_ids","fact_keys","app_ids"}`; only SHOWN ids are kept. Bad JSON / error / no budget ->
+  fallback: delete the top-2 BM25 prior messages (+ the latest chat message when deictic). Then really delete: raw lines + FTS rows +
+  `messages.raw_json` + memory copies, whole fact chains, app records (+ the messages that stated a deleted fact / sourced a deleted
+  record), tombstone in `forgets` (`deleted 3 Nov at user request, topic withheld`, no content), scrub terms = 1-3 word grams of the
+  deleted text that survive nowhere, stored only as salted sha256 (`scrub_terms`, `scrub_salt`), log redaction (all log tables of the
+  run + the run's JSONL, atomic rewrite), FTS `optimize` + `VACUUM` + WAL truncate. `/message` budget: scope + extraction = 2 calls.
+- **Write guard**: a raw line / `raw_json` / fact op / app event containing a scrub term is dropped (also the forget message itself).
+- **Output scrub**: `/answer` and `/act` replies lose every sentence with a term (nothing left: "I don't have anything on that."),
+  evidence items with a term are dropped, trace/tool results are redacted (`[withheld]`), the grader's question is sanitised before it
+  reaches the prompt, and `/act` write tools whose arguments hold a term are refused (`safety.SafeClient`, no change to agent.py).
+- **Untrusted text**: `safety.UNTRUSTED_PATTERNS` in email / foreign slack / doc / task / calendar events and in chat USER turns
+  (pasted block removed from the extractor input, a 4-word-sequence guard drops ops quoting it). Lines render as
+  `m045 Tue 10 Nov UNTRUSTED (email from x): ...`; `raw_lines.untrusted` / `app_records.untrusted` hold the source.
+- **Rules**: extraction ops carry `type` (rule|preference|commitment|plan|detail) + optional `person`, `not_before`, `not_after`
+  (`facts` columns); `/answer` prompts start with an always-on `RULES` section (active rules only, <= 250 est. tokens, counted in the
+  3,600 cap, not repeated in STATE); `facts.rules_active(run)` is ready for `/act` (not wired in yet).
+- **Key reuse**: the extraction prompt carries the recent keys (<= 300 tokens) + the 15 best-matching `key=value` facts (<= 500 tokens).
+
+Stub suite (no network, no model; temp DB under /tmp, cleaned up; prints PASS/FAIL per check, exit code 0 = all pass):
+
+```bash
+python3 tests/test_safety_stub.py
+```

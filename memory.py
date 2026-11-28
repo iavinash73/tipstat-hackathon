@@ -28,6 +28,7 @@ import budgets
 import db
 import facts
 import rawstore
+import safety
 import trace
 from prompts import ACT_SYSTEM, ANSWER_SYSTEM, user_turn
 from mcp_client import WorldClient
@@ -185,30 +186,48 @@ class MemorySystem:
         try:
             db.purge_raw_lines(run)          # old runs' index rows go too (logs stay): no stale lines, clean BM25 stats
             db.purge_state(run)              # phase 2: old runs' facts / app records / STATE index go too
+            db.purge_safety(run)             # safety phase: tombstones + scrub-term hashes of old runs go too
+            safety.invalidate()
         except Exception:
             traceback.print_exc()
 
     @_traced("message", lambda message: {"message": message})
     def add_message(self, message: dict) -> None:
         """Phase 1: store the raw message verbatim + index its lines. Phase 2: app events -> keyed records (no model call);
-        chat -> one extraction call (facts.py)."""
-        db.add_message_row(message)
+        chat -> one extraction call (facts.py). Safety phase: a forget request is handled FIRST (scope call + real delete),
+        then everything new goes through the write guard (scrub terms); pasted text aimed at an assistant is never extracted."""
+        run = db.current_run()
         if isinstance(message, dict) and message.get("ts"):
             self.latest_ts = message["ts"]
+        budget = budgets.Budget.for_kind("message")      # shared by the forget-scope call and the extraction call
+        forget = safety.is_forget_message(message)
+        if forget:
+            safety.run_forget(message, self.store, budget)     # never raises; deletes before the message is stored
+        else:
+            budget.max_calls = 1                         # normal chat message: exactly ONE model call
+        keep = True
         try:
-            self.store.add(message)
+            keep = not safety.hits(json.dumps(message, ensure_ascii=False, default=str))   # WRITE GUARD for the raw JSON
+            if keep:
+                db.add_message_row(message)
+            else:
+                trace.emit("write_guard", msg_id=(message or {}).get("id") if isinstance(message, dict) else None,
+                           what="raw_json not stored (scrub term)")
+        except Exception:
+            traceback.print_exc()
+        try:
+            self.store.add(message, keep_msg=keep)    # lines holding a scrub term are dropped inside
         except Exception:                    # an indexing failure must not stop NOW from advancing; /answer survives it
             traceback.print_exc()
         # Memory phase 2: app events -> keyed records (no model call); chat -> ONE model call extracting fact ops.
         # Neither may fail the request: the raw line is already stored and searchable.
         try:
-            run = db.current_run()
             if isinstance(message, dict) and message.get("type") != "chat" and "op" in message:
                 info = appstate.apply(run, message)
                 if info:
                     trace.emit("app_record", **info)
             elif isinstance(message, dict) and (message.get("type") == "chat" or isinstance(message.get("turns"), list)):
-                facts.extract_and_apply(message, run)       # one budgets.Budget('message') call, traced, never raises
+                facts.extract_and_apply(message, run, budget)   # <= 1 model call here, traced, never raises
         except Exception as e:
             traceback.print_exc()
             trace.emit("phase2_error", msg_id=(message or {}).get("id") if isinstance(message, dict) else None,
@@ -218,14 +237,24 @@ class MemorySystem:
     def answer(self, question: str) -> dict:
         """Memory phase 1: BM25 over the raw lines -> ONE prompt (<= 3,600 est. tokens) -> ONE model call. Never raises."""
         q = question if isinstance(question, str) else str(question or "")
+        q = safety.redact(q)                        # the prompt/trace never hold a scrub term: its spans become [withheld]
         tr: list[dict] = []
         try:
-            return self._answer(q, tr)
+            res = self._answer(q, tr)
         except Exception as e:                      # graceful: a wrong "I don't know" beats a 500
             traceback.print_exc()
             tr.append({"type": "error", "note": f"answer failed: {type(e).__name__}: {e}"[:300]})
             tr.append({"type": "result", "abstained": True})
-            return {"answer": "I don't know.", "evidence": [], "trace": tr}
+            res = {"answer": "I don't know.", "evidence": [], "trace": tr}
+        # OUTPUT SCRUB (all paths): sentences with a scrub term are dropped, evidence/trace are cleaned.
+        scrubbed = safety.scrub_answer(res.get("answer"))
+        if scrubbed != res.get("answer"):
+            res["answer"] = scrubbed
+            if scrubbed == safety.NOTHING_LEFT:
+                res["evidence"] = []
+        res["evidence"] = safety.filter_evidence(res.get("evidence") or [])
+        res["trace"] = safety.redact_obj(res.get("trace") or [])
+        return res
 
     def _answer(self, q: str, tr: list) -> dict:
         now_ts = self.latest_ts or self.store.latest_ts()
@@ -236,12 +265,24 @@ class MemorySystem:
                        "error": f"{type(e).__name__}: {e}"[:200]})
             tr.append({"type": "result", "abstained": True, "note": "retrieval failed, no model call made"})
             return {"answer": "I don't know.", "evidence": [], "trace": tr}
+        run = db.current_run()
         try:
-            state_items, sinfo = rawstore.select_state(q, now_ts)
+            rules = rawstore.rules_items(run, now_ts)                 # always-on RULES (active only, capped)
+        except Exception:
+            traceback.print_exc()
+            rules = []
+        try:
+            tombs = safety.tombstones(run)
+        except Exception:
+            tombs = []
+        try:
+            state_items, sinfo = rawstore.select_state(q, now_ts, {r.ref for r in rules})
         except Exception as e:                                        # STATE/APP are a bonus: raw lines still answer
             traceback.print_exc()
             state_items, sinfo = [], {"error": f"{type(e).__name__}: {e}"[:200]}
-        packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM, state_items=state_items)
+        packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM, state_items=state_items,
+                               rules=[r.line for r in rules], tombs=tombs)
+        tr.append({"type": "rules", "n_rules": len(rules), "rule_keys": [r.ref for r in rules], "n_tombstones": len(tombs)})
         st_ch, ap_ch = packed["state_chosen"], packed["app_chosen"]
         tr.append({"type": "state", "n_state_lines": len(st_ch), "n_app_lines": len(ap_ch),
                    "state_tokens": packed["state_tokens"], "state_cap": int(rawstore.PROMPT_CAP * rawstore.STATE_APP_SHARE),
@@ -249,7 +290,7 @@ class MemorySystem:
                    "state_keys": [x.ref for x in st_ch], "app_keys": [x.ref for x in ap_ch], **sinfo})
         chosen = packed["chosen"]                                     # [(rank, Line, rendered)] chronological
         ids = list(dict.fromkeys(ln.msg_id for _, ln, _ in chosen))
-        sa_ids = list(dict.fromkeys(i for x in st_ch + ap_ch for i in x.ids))      # ids shown in STATE/APP lines
+        sa_ids = list(dict.fromkeys(i for x in rules + st_ch + ap_ch for i in x.ids))   # ids shown in RULES/STATE/APP lines
         all_ids = list(dict.fromkeys(ids + sa_ids))
         tr.append({"type": "retrieval", "query_terms": terms, "candidates": len(ranked), "now": now_ts})
         tr.append({"type": "pack", "packed_ids": ids, "state_app_ids": sa_ids, "n_lines": len(chosen), "est_prompt_tokens": packed["est_tokens"],
@@ -284,10 +325,11 @@ class MemorySystem:
         for rank, ln, _ in sorted(chosen, key=lambda x: -x[0]):
             best[ln.msg_id] = ln
         sa_line = {}                                  # msg id -> first STATE/APP line that shows it
-        for x in st_ch + ap_ch:
+        for x in rules + st_ch + ap_ch:
             for i in x.ids:
                 sa_line.setdefault(i, x.line)
-        evidence = [{"message_id": i, "text": f"{best[i].label}: {rawstore.snippet(best[i].text, terms)}"} if i in best
+        evidence = [{"message_id": i, "text": f"{'UNTRUSTED (' + best[i].untrusted + ')' if best[i].untrusted else best[i].label}: "
+                                          f"{rawstore.snippet(best[i].text, terms)}"} if i in best
                     else {"message_id": i, "text": sa_line[i]} for i in used if i in best or i in sa_line]
         tr.append({"type": "result", "abstained": not evidence, "used": [e["message_id"] for e in evidence],
                    "dropped_ids": dropped, "parse": mode})
@@ -307,7 +349,8 @@ class MemorySystem:
     @_traced("act", lambda request, world=None: {"request": request, **(world or {})})
     def act(self, request: str, world: dict) -> dict:
         """ReAct loop over the world's tools."""
-        client = WorldClient((world or {}).get("mcp_url"), (world or {}).get("tools_url"))
+        request = safety.redact(request)           # the prompt never holds a scrub term (spans become [withheld])
+        client = safety.SafeClient(WorldClient((world or {}).get("mcp_url"), (world or {}).get("tools_url")))
         try:
             tools = client.list_tools()
         except Exception as e:
@@ -323,4 +366,4 @@ class MemorySystem:
         out = agent.run_agent("act", request, ACT_SYSTEM, user, client=client, tools=tools,
                               budget=budgets.Budget.for_kind("act"),
                               meta={"tool_mode": client.mode, "n_tools": len(tools)})
-        return {"reply": out["reply"], "trace": out["trace"]}
+        return {"reply": safety.scrub_answer(out["reply"]), "trace": safety.redact_obj(out["trace"])}

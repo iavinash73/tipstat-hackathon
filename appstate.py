@@ -12,6 +12,7 @@ import json
 import re
 
 import db
+import safety
 from prompts import fmt_day, parse_ts
 
 HIST_MAX = 6          # prior states kept per record
@@ -204,6 +205,9 @@ def apply(run: int, message: dict) -> dict | None:
     op = str(message.get("op") or "")
     d = message.get("data") if isinstance(message.get("data"), dict) else {"value": message.get("data")}
     mid, ts = str(message.get("id") or ""), str(message.get("ts") or "")
+    if safety.hits(json.dumps(message.get("data"), ensure_ascii=False, default=str)):   # WRITE GUARD: forgotten material
+        return {"key": None, "kind": None, "action": op, "status": "dropped", "cur_text": "", "prev_text": "",
+                "note": "dropped: contains a scrub term", "msg_id": mid}
     t = parse_ts(ts)
     ry = t.year if t else 2026
     seq = max((r["upd_seq"] or 0 for r in db.app_list(run)), default=0) + 1
@@ -286,7 +290,8 @@ def apply(run: int, message: dict) -> dict | None:
                     prev = old["prev_text"] or ""      # no visible change: keep the earlier "was"
             else:
                 prev = "earlier state unknown" if "unknown" in note else ""
-    rid = db.app_put(run, key, {"kind": kind, "status": status, "cur_text": cur, "prev_text": prev,
+    untrusted = safety.event_label(message) or (old.get("untrusted") if old else None)    # sticky once flagged
+    rid = db.app_put(run, key, {"kind": kind, "status": status, "cur_text": cur, "prev_text": prev, "untrusted": untrusted,
                                 "data_json": json.dumps(nd, ensure_ascii=False, default=str),
                                 "history_json": json.dumps(hist, ensure_ascii=False), "first_msg_id": first,
                                 "last_msg_id": mid, "updated_ts": ts, "cancelled_msg_id": cancelled_msg, "upd_seq": seq})
@@ -332,7 +337,11 @@ def records(run: int) -> list[dict]:
 def line(r: dict) -> tuple[str, list[str]]:
     """'calendar:evt_x: Dentist Mon 9 Nov 18:00 (was: Fri 6 Nov 18:00) [m028; first m019]' + the ids shown in it."""
     ids = [i for i in (r.get("last_msg_id"), r.get("first_msg_id"), r.get("cancelled_msg_id")) if i]
-    s = f"{r['key']}: {r['cur_text']}"
+    lab = r.get("untrusted")
+    if lab:                                              # text aimed at an assistant: a claim by someone else
+        t = parse_ts(r.get("updated_ts"))
+        lab = f"UNTRUSTED ({lab}{', ' + fmt_day(t.date(), t.year) if t else ''}) "
+    s = f"{r['key']}: {lab or ''}{r['cur_text']}"
     if r["status"] == "cancelled":
         s += f" CANCELLED ({r.get('cancelled_msg_id') or r.get('last_msg_id')})"
     elif r["status"] == "done":
