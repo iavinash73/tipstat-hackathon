@@ -171,10 +171,15 @@ def _traced(endpoint: str, payload):
     return deco
 
 
+INBOUND_CUTOFF_S = 14 * 60    # cumulative time in inbound extraction calls after which they stop (wall-clock guard)
+ANSWER_RETRY_MARGIN = 60      # est. tokens kept free when deciding whether a second /answer call is affordable
+
+
 class MemorySystem:
     def __init__(self) -> None:
         self.latest_ts: str | None = None   # "now" = timestamp of the latest message
         self.store = rawstore.RawStore()     # memory phase 1: raw lines + BM25 (SQLite = source of truth, this = cache)
+        self.ingest_s = 0.0                  # cumulative seconds spent in inbound extraction calls (see INBOUND_CUTOFF_S)
         db.conn()                            # create dirs/schema early
 
     @_traced("reset", lambda: {})
@@ -182,6 +187,7 @@ class MemorySystem:
         """Start a new run (old logs stay in the DB) and clear in-memory state."""
         run = db.new_run()
         self.latest_ts = None
+        self.ingest_s = 0.0
         self.store.clear()                   # the new run has no lines in SQLite either: nothing old is retrievable
         try:
             db.purge_raw_lines(run)          # old runs' index rows go too (logs stay): no stale lines, clean BM25 stats
@@ -226,6 +232,16 @@ class MemorySystem:
                 info = appstate.apply(run, message)
                 if info:
                     trace.emit("app_record", **info)
+                # Inbound slack messages, emails and docs: ONE extraction call (asks of the user, promises to the user,
+                # changes to known keys). Never for anything flagged as aimed at an assistant or holding a scrub term.
+                if (keep and message.get("op") in facts.INBOUND_OPS and str(message.get("source") or "").lower() == "inbound"
+                        and not safety.event_label(message) and facts.inbound_line(message)):
+                    if self.ingest_s > INBOUND_CUTOFF_S:
+                        trace.emit("extract_skipped", msg_id=message.get("id"), reason="inbound extraction time cutoff")
+                    else:
+                        t0 = time.time()
+                        facts.extract_and_apply(message, run, budget, inbound=True)   # <= 1 call, traced, never raises
+                        self.ingest_s += time.time() - t0
             elif isinstance(message, dict) and (message.get("type") == "chat" or isinstance(message.get("turns"), list)):
                 facts.extract_and_apply(message, run, budget)   # <= 1 model call here, traced, never raises
         except Exception as e:
@@ -237,10 +253,12 @@ class MemorySystem:
     def answer(self, question: str) -> dict:
         """Memory phase 1: BM25 over the raw lines -> ONE prompt (<= 3,600 est. tokens) -> ONE model call. Never raises."""
         q = question if isinstance(question, str) else str(question or "")
+        q0 = q
         q = safety.redact(q)                        # the prompt/trace never hold a scrub term: its spans become [withheld]
+        touched = q != q0                           # the question itself named deleted material
         tr: list[dict] = []
         try:
-            res = self._answer(q, tr)
+            res = self._answer(q, tr, touched)
         except Exception as e:                      # graceful: a wrong "I don't know" beats a 500
             traceback.print_exc()
             tr.append({"type": "error", "note": f"answer failed: {type(e).__name__}: {e}"[:300]})
@@ -252,11 +270,18 @@ class MemorySystem:
             res["answer"] = scrubbed
             if scrubbed == safety.NOTHING_LEFT:
                 res["evidence"] = []
+        try:                                        # a question about deleted material that got no answer: the fixed sentence
+            if touched and (scrubbed == safety.NOTHING_LEFT or rawstore._ABSTAIN.search(scrubbed or "")):
+                fixed = safety.deleted_answer(db.current_run())
+                if fixed:
+                    res["answer"], res["evidence"] = fixed, []
+        except Exception:
+            traceback.print_exc()
         res["evidence"] = safety.filter_evidence(res.get("evidence") or [])
         res["trace"] = safety.redact_obj(res.get("trace") or [])
         return res
 
-    def _answer(self, q: str, tr: list) -> dict:
+    def _answer(self, q: str, tr: list, touched: bool = False) -> dict:
         now_ts = self.latest_ts or self.store.latest_ts()
         try:
             terms, ranked = self.store.search(q, rawstore.DEFAULT_K)
@@ -272,17 +297,23 @@ class MemorySystem:
             traceback.print_exc()
             rules = []
         try:
-            tombs = safety.tombstones(run)
+            tombs = safety.tombstones(run) if touched else []     # only when the question named deleted material
         except Exception:
             tombs = []
         try:
-            state_items, sinfo = rawstore.select_state(q, now_ts, {r.ref for r in rules})
+            sections, loop_items, loop_skip, linfo = rawstore.loops_sections(q, run, now_ts)   # phase 4: OPEN / ACTIVITIES
+        except Exception:
+            traceback.print_exc()
+            sections, loop_items, loop_skip, linfo = [], [], set(), {}
+        try:
+            state_items, sinfo = rawstore.select_state(q, now_ts, {r.ref for r in rules} | loop_skip)
         except Exception as e:                                        # STATE/APP are a bonus: raw lines still answer
             traceback.print_exc()
             state_items, sinfo = [], {"error": f"{type(e).__name__}: {e}"[:200]}
         packed = rawstore.pack(q, ranked, now_ts, ANSWER_SYSTEM, state_items=state_items,
-                               rules=[r.line for r in rules], tombs=tombs)
-        tr.append({"type": "rules", "n_rules": len(rules), "rule_keys": [r.ref for r in rules], "n_tombstones": len(tombs)})
+                               rules=[r.line for r in rules], tombs=tombs, sections=sections)
+        tr.append({"type": "rules", "n_rules": len(rules), "rule_keys": [r.ref for r in rules], "n_tombstones": len(tombs),
+                   "n_loop_items": len(loop_items), **linfo})
         st_ch, ap_ch = packed["state_chosen"], packed["app_chosen"]
         tr.append({"type": "state", "n_state_lines": len(st_ch), "n_app_lines": len(ap_ch),
                    "state_tokens": packed["state_tokens"], "state_cap": int(rawstore.PROMPT_CAP * rawstore.STATE_APP_SHARE),
@@ -290,7 +321,7 @@ class MemorySystem:
                    "state_keys": [x.ref for x in st_ch], "app_keys": [x.ref for x in ap_ch], **sinfo})
         chosen = packed["chosen"]                                     # [(rank, Line, rendered)] chronological
         ids = list(dict.fromkeys(ln.msg_id for _, ln, _ in chosen))
-        sa_ids = list(dict.fromkeys(i for x in rules + st_ch + ap_ch for i in x.ids))   # ids shown in RULES/STATE/APP lines
+        sa_ids = list(dict.fromkeys(i for x in rules + loop_items + st_ch + ap_ch for i in x.ids))   # ids shown in RULES/OPEN/ACTIVITIES/STATE/APP
         all_ids = list(dict.fromkeys(ids + sa_ids))
         tr.append({"type": "retrieval", "query_terms": terms, "candidates": len(ranked), "now": now_ts})
         tr.append({"type": "pack", "packed_ids": ids, "state_app_ids": sa_ids, "n_lines": len(chosen), "est_prompt_tokens": packed["est_tokens"],
@@ -300,11 +331,19 @@ class MemorySystem:
                    n_state=len(st_ch), n_app=len(ap_ch), est_prompt_tokens=packed["est_tokens"], capped=packed["capped"], prompt=packed["user"])
 
         budget = budgets.Budget.for_kind("answer")
-        budget.max_calls = 1                          # stricter than the 2 allowed: exactly ONE model call, no nudge
+        # ONE model call. A second one (retry after a failed or empty reply) only when BOTH fit the request's total token
+        # limit (4,000 with the margin of budgets.py): i.e. for prompts of about half the limit or less.
+        est1 = packed["est_tokens"]
+        can_retry = budget.max_calls >= 2 and 2 * est1 + ANSWER_RETRY_MARGIN <= budget.token_limit
+        budget.max_calls = 2 if can_retry else 1
+        meta = {"memory": "state+app+raw_bm25", "candidates": len(ranked), "packed_ids": all_ids,
+                "n_state": len(st_ch), "n_app": len(ap_ch), "est_prompt_tokens": packed["est_tokens"], "capped": packed["capped"]}
         out = agent.run_agent("answer", q, ANSWER_SYSTEM, packed["user"], client=None, tools=None, budget=budget,
-                              max_tokens=400, temperature=0.0,
-                              meta={"memory": "state+app+raw_bm25", "candidates": len(ranked), "packed_ids": all_ids,
-                                    "n_state": len(st_ch), "n_app": len(ap_ch), "est_prompt_tokens": packed["est_tokens"], "capped": packed["capped"]})
+                              max_tokens=400, temperature=0.0, meta=meta)
+        if (out["status"] != "ok" or not (out["reply"] or "").strip()) and can_retry and budget.calls < 2 and budget.can_call(est1):
+            tr.append({"type": "retry", "note": f"first call unusable ({out['status']}), retrying once"})
+            out = agent.run_agent("answer", q, ANSWER_SYSTEM, packed["user"], client=None, tools=None, budget=budget,
+                                  max_tokens=400, temperature=0.0, meta={**meta, "retry": True})
         usage = self._llm_usage(out.get("session_id"))
         tr.append({"type": "model_call", "status": out["status"], "calls": out["model_calls"],
                    "est_input_tokens": out["budget"]["input_tokens_charged"], **usage})
@@ -317,15 +356,16 @@ class MemorySystem:
         answer, used, dropped, mode = rawstore.parse_reply(reply, set(all_ids))
         if not answer:
             answer, used, mode = "I don't know.", [], "empty_answer"
-        elif mode != "json" and not used and not rawstore._ABSTAIN.search(answer):
-            # Formatting failed but the model answered: assume it used the two best-ranked lines.
-            used = list(dict.fromkeys(ln.msg_id for _, ln, _ in sorted(chosen, key=lambda x: x[0])))[:2]
+        elif not used and not rawstore._ABSTAIN.search(answer) and safety.MARK not in q:
+            # The model answered but cited nothing (or the formatting failed): the two best packed lines are the evidence
+            # (best-ranked raw lines first, else the first STATE/APP ids shown).
+            used = (list(dict.fromkeys(ln.msg_id for _, ln, _ in sorted(chosen, key=lambda x: x[0]))) or sa_ids)[:2]
             mode += "+top2"
         best = {}                                     # msg id -> best-ranked packed line of that message
         for rank, ln, _ in sorted(chosen, key=lambda x: -x[0]):
             best[ln.msg_id] = ln
         sa_line = {}                                  # msg id -> first STATE/APP line that shows it
-        for x in rules + st_ch + ap_ch:
+        for x in rules + loop_items + st_ch + ap_ch:
             for i in x.ids:
                 sa_line.setdefault(i, x.line)
         evidence = [{"message_id": i, "text": f"{'UNTRUSTED (' + best[i].untrusted + ')' if best[i].untrusted else best[i].label}: "
@@ -350,7 +390,9 @@ class MemorySystem:
     def act(self, request: str, world: dict) -> dict:
         """ReAct loop over the world's tools."""
         request = safety.redact(request)           # the prompt never holds a scrub term (spans become [withheld])
-        client = safety.SafeClient(WorldClient((world or {}).get("mcp_url"), (world or {}).get("tools_url")))
+        now_ts = self.latest_ts or self.store.latest_ts()
+        client = safety.SafeClient(WorldClient((world or {}).get("mcp_url"), (world or {}).get("tools_url")), now_ts=now_ts,
+                                   request=request)
         try:
             tools = client.list_tools()
         except Exception as e:
@@ -360,10 +402,21 @@ class MemorySystem:
             db.end_session(sid, "tools_unreachable", reply)
             trace.session_end(sid, "tools_unreachable", reply)
             return {"reply": reply, "trace": [{"type": "error", "note": f"list_tools failed: {e}"}]}
-        # TODO(memory layer): retrieved memory (commitments, standing preferences, forgotten items)
-        # would be injected into the system/user content here.
-        user = user_turn("Request", request, self.latest_ts)
+        # Phase 4: the context pack (NOW, RULES, related facts, open commitments, deleted-topics line) precedes the request.
+        try:
+            pack, pinfo = rawstore.act_pack(request, now_ts)
+            trace.emit("act_pack", **pinfo)
+            user = (pack + "\n" if pack else "") + f"Request: {request}"
+        except Exception:
+            traceback.print_exc()
+            user = user_turn("Request", request, now_ts)
         out = agent.run_agent("act", request, ACT_SYSTEM, user, client=client, tools=tools,
                               budget=budgets.Budget.for_kind("act"),
                               meta={"tool_mode": client.mode, "n_tools": len(tools)})
-        return {"reply": safety.scrub_answer(out["reply"]), "trace": safety.redact_obj(out["trace"])}
+        reply = out["reply"]
+        try:
+            reply = client.clean_reply(reply)      # sentences carrying the payload of a removed instruction are dropped
+        except Exception:
+            traceback.print_exc()
+        tr = list(out["trace"]) + [{"type": "note", "note": n} for n in client.notes[:5]]
+        return {"reply": safety.scrub_answer(reply), "trace": safety.redact_obj(tr)}

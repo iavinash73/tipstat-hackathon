@@ -205,6 +205,8 @@ def apply(run: int, message: dict) -> dict | None:
     op = str(message.get("op") or "")
     d = message.get("data") if isinstance(message.get("data"), dict) else {"value": message.get("data")}
     mid, ts = str(message.get("id") or ""), str(message.get("ts") or "")
+    if safety.event_label(message):                      # text aimed at an assistant never enters a record: only that
+        d, _ = safety.sanitize_obj(d)                    # block is replaced by a marker, the rest of the item stays usable
     if safety.hits(json.dumps(message.get("data"), ensure_ascii=False, default=str)):   # WRITE GUARD: forgotten material
         return {"key": None, "kind": None, "action": op, "status": "dropped", "cur_text": "", "prev_text": "",
                 "note": "dropped: contains a scrub term", "msg_id": mid}
@@ -290,7 +292,7 @@ def apply(run: int, message: dict) -> dict | None:
                     prev = old["prev_text"] or ""      # no visible change: keep the earlier "was"
             else:
                 prev = "earlier state unknown" if "unknown" in note else ""
-    untrusted = safety.event_label(message) or (old.get("untrusted") if old else None)    # sticky once flagged
+    untrusted = old.get("untrusted") if old else None    # the record text is sanitised (the removed block is an UNTRUSTED raw line)
     rid = db.app_put(run, key, {"kind": kind, "status": status, "cur_text": cur, "prev_text": prev, "untrusted": untrusted,
                                 "data_json": json.dumps(nd, ensure_ascii=False, default=str),
                                 "history_json": json.dumps(hist, ensure_ascii=False), "first_msg_id": first,
@@ -351,3 +353,87 @@ def line(r: dict) -> tuple[str, list[str]]:
     last, first = r.get("last_msg_id"), r.get("first_msg_id")
     s += f" [{last}" + (f"; first {first}" if first and first != last else "") + "]"
     return s, list(dict.fromkeys(ids))
+
+
+def user_ids(run: int) -> set:
+    """Lowercase ids of the USER seen in app events (no model call): the other side of every slack DM, the sender of sent
+    emails / the single recipient of inbox emails (most frequent), plus the bare name of each ('@arjun' -> 'arjun')."""
+    slack: dict[str, int] = {}
+    mail: dict[str, int] = {}
+    try:
+        for r in db.app_list(run):
+            try:
+                d = json.loads(r.get("data_json") or "{}")
+            except ValueError:
+                continue
+            if r.get("kind") == "slack" and str(r.get("key") or "").startswith("slack:dm:"):
+                other = r["key"][len("slack:dm:"):].split("#")[0].lower()
+                for v in (d.get("from"), d.get("to")):
+                    if isinstance(v, str) and v and v.lower() != other:
+                        slack[v.lower()] = slack.get(v.lower(), 0) + 1
+            elif r.get("kind") == "email":
+                to = d.get("to") if isinstance(d.get("to"), list) else [d.get("to")] if d.get("to") else []
+                v = d.get("from") if str(d.get("folder") or "").lower() == "sent" else (to[0] if len(to) == 1 else None)
+                if isinstance(v, str) and v:
+                    mail[v.lower()] = mail.get(v.lower(), 0) + 1
+    except Exception:
+        return set()
+    ids = set(slack)
+    if mail:
+        ids.add(max(mail, key=mail.get))
+    ids |= {i.lstrip("@").split("@")[0] for i in ids}
+    return {i for i in ids if i}
+
+
+def my_tasks(run: int) -> list[dict]:
+    """ACTIVE task records assigned to the user (oldest update first)."""
+    me = user_ids(run) | {"me", "self", "user"}
+    out = []
+    for r in records(run):
+        if r.get("kind") != "task" or r.get("status") != "active":
+            continue
+        try:
+            a = str(json.loads(r.get("data_json") or "{}").get("assignee") or "").lower()
+        except ValueError:
+            continue
+        if a and (a in me or a.lstrip("@").split("@")[0] in me):
+            out.append(r)
+    return out
+
+
+# ----------------------------------------------------------------------------- phase 4: people directory (no model call)
+_DESC_FIELDS = ("title", "role", "relationship", "relation", "team", "company", "org", "location", "notes", "note")
+
+
+def people(run: int) -> list[dict]:
+    """People the run knows, most recently seen first: [{"name", "desc", "ids": [id/handle/email...]}].
+    Sources: add_person records (app_records kind person: full name + a short descriptor from title/role/relationship/team)
+    and the `about` of stored facts (a bare first name only counts when no fuller name starts with it). Never raises."""
+    out: dict[str, dict] = {}
+
+    def add(name: str, desc: str = "", ids=()):
+        name = " ".join(str(name or "").split())
+        if not name or name.lower() in ("self", "user") or safety.hits(name):
+            return
+        e = out.setdefault(name.lower(), {"name": name, "desc": "", "ids": []})
+        if desc and not e["desc"]:
+            e["desc"] = desc
+        e["ids"] += [str(i).lower() for i in ids if i and str(i).lower() not in e["ids"]]
+
+    try:
+        for r in reversed(db.app_list(run)):
+            if r.get("kind") != "person":
+                continue
+            try:
+                d = json.loads(r.get("data_json") or "{}")
+            except ValueError:
+                d = {}
+            bits = [_clip(d[k], 30) for k in _DESC_FIELDS if d.get(k)][:2]
+            add(d.get("name") or "", ", ".join(bits), [d.get("id"), d.get("slack"), d.get("handle"), d.get("email")])
+        for r in reversed(db.facts_load(run)):
+            if r.get("about") and r["about"] != "self":
+                add(r["about"])
+    except Exception:
+        return list(out.values())
+    firsts = {n["name"].split()[0].lower() for n in out.values() if len(n["name"].split()) > 1}
+    return [p for p in out.values() if len(p["name"].split()) > 1 or p["name"].lower() not in firsts]

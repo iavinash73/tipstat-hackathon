@@ -84,7 +84,9 @@ _MIGRATIONS = [("sessions", "http_request_id", "INTEGER"), ("tool_results", "tra
                # safety phase: UNTRUSTED source label on lines/records; rule type + person + time window on facts
                ("raw_lines", "untrusted", "TEXT"), ("app_records", "untrusted", "TEXT"),
                ("facts", "type", "TEXT"), ("facts", "person", "TEXT"), ("facts", "not_before", "TEXT"),
-               ("facts", "not_after", "TEXT")]
+               ("facts", "not_after", "TEXT"),
+               # phase 4: activity kind (gym, run, trip...) and the reason a commitment was closed ('done'; NULL = dropped)
+               ("facts", "kind", "TEXT"), ("facts", "closed", "TEXT")]
 _COLS: dict[str, set] = {}
 _current_run_id: int | None = None
 
@@ -373,17 +375,17 @@ def fact_insert(run_id: int, f: dict) -> int:
         c = conn()
         seq = (c.execute("SELECT MAX(seq) FROM facts WHERE run_id=?", (run_id,)).fetchone()[0] or 0) + 1
         cur = c.execute("INSERT INTO facts(run_id, key, value, about, fact_date, msg_id, status, superseded_by, supersedes,"
-                        " seq, created_ts, cancelled_msg_id, type, person, not_before, not_after)"
-                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        " seq, created_ts, cancelled_msg_id, type, person, not_before, not_after, kind, closed)"
+                        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (run_id, f["key"], f.get("value", ""), f.get("about", "self"), f.get("fact_date"), f.get("msg_id"),
                          f.get("status", "current"), f.get("superseded_by"), f.get("supersedes"), seq, time.time(),
                          f.get("cancelled_msg_id"), f.get("type") or "detail", f.get("person"), f.get("not_before"),
-                         f.get("not_after")))
+                         f.get("not_after"), f.get("kind"), f.get("closed")))
         return cur.lastrowid
 
 
 def fact_set(fact_id: int, **cols) -> None:
-    ok = {"status", "superseded_by", "cancelled_msg_id"}
+    ok = {"status", "superseded_by", "cancelled_msg_id", "closed"}
     sets = [k for k in cols if k in ok]
     if sets:
         _exec(f"UPDATE facts SET {', '.join(k + '=?' for k in sets)} WHERE id=?", tuple(cols[k] for k in sets) + (fact_id,))

@@ -321,3 +321,38 @@ Stub suite (no network, no model; temp DB under /tmp, cleaned up; prints PASS/FA
 ```bash
 python3 tests/test_safety_stub.py
 ```
+
+## 11. Phase 4: /act context pack, write checks, open loops, counting, people
+
+All plain code; no new model calls (the extraction call is still ONE per chat message, /answer still ONE call <= 3,600).
+
+- **/act pack** (`rawstore.act_pack`, used by `memory.act`; the user turn is `<pack>\nRequest: ...`): `NOW:` block (+ the proven
+  Next days / Weeks lines, `prompts.act_now_block`), `RULES` (`rules_active`, <= 250), `RELATED FACTS` (BM25 hits of
+  `select_state(request)`, facts only, STATE-style, `ACT_FACTS_CAP`=600), `OPEN COMMITMENTS` (`ACT_OPEN_CAP`=250, newest kept,
+  `+N more`), one deleted-topics line when a forget tombstone exists. Hard cap `ACT_PACK_CAP`=1,100 est. tokens (resent on every
+  call): trimming drops related facts, then commitments, then the calendar lines; RULES + the deleted line never. Scrubbed; no
+  app records / raw lines / UNTRUSTED text; empty store = NOW only. `ACT_SYSTEM` ~521 tokens.
+- **SafeClient** (`safety.py`, `SafeClient(client, now_ts, run)`), write tools only, in order, each a recoverable `blocked: ...`
+  error (trace event `act_blocked`: reason + tool, no content): scrub term; UNTRUSTED text (>= 4 contiguous words copied from an
+  untrusted line/record, or `UNTRUSTED_PATTERNS`); quiet hours (`check_quiet_hours`: active rule with person + not_before /
+  not_after vs NOW = latest message clock, send/reply/post tools; scheduling tools judged by their send time; `MORNING_RESET`=06:00;
+  unknown recipient / no person = allowed); overlap (`check_overlap`: `calendar_create_event` only, vs active app records and events
+  created in the same /act, +30 min when no end).
+- **Open loops** (`facts.py`): type `commitment` (only what the user promised / was asked / decided). Cancel with value `done` closes it
+  (`facts.closed='done'`, STATE shows `done (m..)`); other cancels = CANCELLED. Very long messages (> 3x running median, > 600 chars)
+  keep <= 2 new commitments, only dated or named ones. `/answer` questions matching `rawstore.OPEN_TRIGGER` always get `OPEN:` with all
+  open commitments (shared `LOOPS_CAP`=400 est. tokens inside the 3,600 cap).
+- **Counting**: type `activity` needs a valid ISO date + `kind` (else detail); key `<kind>_<YYYY_MM_DD>`, one fact per occurrence.
+  `COUNT_TRIGGER` questions get `ACTIVITIES:` (sorted by date) + a code-computed `Count (...)` hint (status current, about self,
+  date <= NOW; the hint keeps the full count when lines are truncated).
+- **People**: `appstate.people(run)` (add_person records + `about` values); the extractor gets a `PEOPLE:` line (<= 150 tokens, `*` marks
+  shared first names). `facts.normalise_ops`: keys carry the full-name slug, a first name matching ONE person becomes the full name,
+  2+ matches stay as given (trace `ambiguous_person`), `about` is kept.
+- **DB**: `facts.kind`, `facts.closed` (nullable, added by ALTER; old DB files open).
+
+Stub suite (no network, no model; temp DB under /tmp, cleaned up; exit code 0 = all pass). Run both:
+
+```bash
+python3 tests/test_phase4_stub.py
+python3 tests/test_safety_stub.py
+```

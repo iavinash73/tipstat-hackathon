@@ -15,6 +15,7 @@ import time
 import traceback
 
 import agent
+import appstate
 import budgets
 import db
 import prompts
@@ -28,15 +29,28 @@ SIMILAR_N = 15              # similar facts shown
 SIMILAR_VALUE_CHARS = 120
 RULES_TOKEN_CAP = 250       # the always-on RULES section of /answer (counted inside its 3,600 cap)
 RULES_HEADER = "RULES (standing, from the user):"
-TYPES = ("rule", "preference", "commitment", "plan", "detail")
+TYPES = ("rule", "preference", "commitment", "plan", "activity", "detail")
 _HHMM = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
-_FIELDS = ("type", "person", "not_before", "not_after")
+_FIELDS = ("type", "person", "not_before", "not_after", "kind")
+# Inbound app items (someone else wrote them): a commitment's `kind` says whose it is and `person` holds the sender;
+# on any other fact `person` = who last changed it. (Rules keep their own meaning of person; activities of kind.)
+ASKED, OWED = "asked", "owed"
+INBOUND_OPS = ("add_message", "add_email", "add_doc", "update_doc")
+INBOUND_CHARS = 2500        # text of one inbound item sent to the extractor
+INBOUND_MIN_CHARS = 12
 ASSISTANT_CHARS = 400       # one assistant turn, context only
 MAX_OPS = 12                # ops applied per message
-MAX_OUT_TOKENS = 600
+MAX_OUT_TOKENS = 1000       # a truncated reply is still salvaged (parse_ops)
 PROMPT_RESERVE = 400        # tokens kept for the system prompt + headers when clipping the user turns
 VALUE_CHARS = 300
 _SELF = {"self", "user", "me", "i", "myself", "the user", ""}
+# phase 4
+PEOPLE_TOKEN_CAP = 150      # the PEOPLE directory sent to the extractor (counted inside the extraction budget)
+LONG_FACTOR = 3             # a message is "very long" above LONG_FACTOR x the running median user-text length ...
+LONG_MIN_CHARS = 600        # ... and above this many chars
+LONG_MAX_COMMITMENTS = 2    # commitments kept from a very long message (only dated or named ones)
+OPEN_TOKEN_CAP = 400        # OPEN section of /answer (counted inside the 3,600 cap)
+_DONE_WORDS = {"done", "completed", "finished"}   # a cancel with one of these values CLOSES a commitment
 
 
 # ----------------------------------------------------------------------------- normalisation
@@ -116,12 +130,50 @@ def similar_facts(run: int, text: str, cap_tokens: int = SIMILAR_TOKEN_CAP) -> l
     return out
 
 
-def build_prompt(message: dict, run: int, cap: int | None = None, blocks_out: list | None = None) -> tuple[list[dict] | None, dict]:
+def inbound_sender(message: dict) -> str:
+    d = message.get("data") if isinstance(message.get("data"), dict) else {}
+    for k in ("from", "author", "updated_by", "created_by", "owner"):
+        if d.get(k):
+            return " ".join(str(d[k]).split())[:40]
+    return ""
+
+
+def inbound_line(message: dict) -> str:
+    """'INBOUND <app> from <sender>: text' for an inbound slack message, email or doc ('' when there is no usable text)."""
+    d = message.get("data") if isinstance(message.get("data"), dict) else {}
+    op = str(message.get("op") or "")
+    who = inbound_sender(message) or "?"
+    if op == "add_message":
+        app = f"slack {d['channel']}" if d.get("channel") else "slack DM" + (f" to {d['to']}" if d.get("to") else "")
+        text = str(d.get("text") or "")
+    elif op == "add_email":
+        to = d.get("to")
+        to = ", ".join(str(x) for x in to[:4]) if isinstance(to, list) else str(to or "")
+        app = "email" + (f" to {to}" if to else "")
+        text = (f"subject: {d.get('subject')}. " if d.get("subject") else "") + str(d.get("body") or "")
+    else:
+        app = "doc" + (f" \"{str(d.get('title'))[:60]}\"" if d.get("title") else "")
+        text = str(d.get("append") or d.get("body") or d.get("text") or "")
+    text = " ".join(text.split())
+    if len(text) < INBOUND_MIN_CHARS:
+        return ""
+    return f"INBOUND {app} from {who}: {text[:INBOUND_CHARS]}"
+
+
+def build_prompt(message: dict, run: int, cap: int | None = None, blocks_out: list | None = None,
+                 inbound: bool = False) -> tuple[list[dict] | None, dict]:
     """(chat messages for the model or None when the message has no user text, info for the trace).
     SAFETY: pasted blocks aimed at an assistant are removed (and returned in blocks_out), scrub-term spans become
-    '[withheld]', similar facts / keys holding a scrub term are never shown. cap = tokens this call may use."""
+    '[withheld]', similar facts / keys holding a scrub term are never shown. cap = tokens this call may use.
+    inbound=True: the message is an app item someone else sent; it is shown as ONE 'INBOUND <app> from <sender>: text' line."""
     turns = message.get("turns") if isinstance(message.get("turns"), list) else []
     norm, removed = [], 0
+    if inbound:
+        il = inbound_line(message)
+        if not il or safety.has_untrusted(il):
+            return None, {"reason": "inbound item without usable text" if not il else "inbound item aimed at an assistant",
+                          "removed_blocks": 0}
+        norm, turns = [("user", safety.redact(il))], []
     for t in turns:
         t = t if isinstance(t, dict) else {"role": "user", "content": t}
         rest, blocks = safety.strip_untrusted(str(t.get("content") or ""))
@@ -146,8 +198,11 @@ def build_prompt(message: dict, run: int, cap: int | None = None, blocks_out: li
         shown.append(k)
         used += t
     dropped = len(keys) - len(shown)
-    keys_txt = ("Existing keys (most recently touched first): " + ", ".join(shown) +
-                (f" (+{dropped} older keys not shown)" if dropped else "")) if shown else "Existing keys: none yet."
+    people_txt = people_block(run)
+    keys_txt = (("Existing keys (most recently touched first): " + ", ".join(shown) +
+                 (f" (+{dropped} older keys not shown)" if dropped else "")) if shown else "Existing keys: none yet.")
+    if people_txt:
+        keys_txt = people_txt + "\n" + keys_txt
     if sim:
         keys_txt += "\nSimilar existing facts (key=value; reuse the key when the message is about the same thing):\n" + \
                     "\n".join("- " + x for x in sim)
@@ -164,13 +219,13 @@ def build_prompt(message: dict, run: int, cap: int | None = None, blocks_out: li
         if role == "user":
             c2 = _fit(c, per_user)
             clipped += c2 != c
-            lines.append(f"USER[{i}]: {c2}")
+            lines.append(c2 if inbound else f"USER[{i}]: {c2}")
         else:
             lines.append(f"ASSISTANT[{i}] (context only, not a source): {c[:ASSISTANT_CHARS]}")
-    user = f"{header}\n{keys_txt}\nChat:\n" + "\n".join(lines)
+    user = f"{header}\n{keys_txt}\n{'Inbound item (someone else wrote it)' if inbound else 'Chat'}:\n" + "\n".join(lines)
     info = {"keys_total": len(keys), "keys_shown": len(shown), "keys_dropped": dropped, "keys_tokens": used,
             "similar_shown": len(sim), "similar_tokens": sum(budgets.approx_tokens(x) + 1 for x in sim),
-            "clipped_user_turns": clipped, "removed_blocks": removed}
+            "clipped_user_turns": clipped, "removed_blocks": removed, "people_tokens": budgets.approx_tokens(people_txt)}
     return [{"role": "system", "content": EXTRACT_SYSTEM}, {"role": "user", "content": user}], info
 
 
@@ -186,9 +241,13 @@ def parse_ops(text: str) -> tuple[list[dict] | None, list[str]]:
             break
         except (ValueError, TypeError):
             continue
+    salvaged = False
     if not isinstance(obj, dict) or not isinstance(obj.get("ops"), list):
-        return None, ["wrong shape or unparseable"]
-    ops, notes = [], []
+        got = _salvage_ops(body)                         # truncated / malformed reply: keep every complete op object
+        if got is None:
+            return None, ["wrong shape or unparseable"]
+        obj, salvaged = {"ops": got}, True
+    ops, notes = [], (["reply repaired: complete ops salvaged from malformed JSON"] if salvaged else [])
     for i, o in enumerate(obj["ops"][:MAX_OPS * 2]):
         try:
             if not isinstance(o, dict):
@@ -211,6 +270,10 @@ def parse_ops(text: str) -> tuple[list[dict] | None, list[str]]:
             for tf in ("not_before", "not_after"):
                 if tf in o:
                     new[tf] = norm_time(o.get(tf))
+            if "kind" in o:
+                new["kind"] = norm_key(o.get("kind"))[:30] or None
+            if o.get("basis"):
+                new["basis"] = norm_key(o.get("basis"))[:20]
             ops.append(new)
         except Exception as e:
             notes.append(f"op[{i}] dropped: {e}")
@@ -218,6 +281,25 @@ def parse_ops(text: str) -> tuple[list[dict] | None, list[str]]:
         notes.append(f"{len(ops) - MAX_OPS} ops beyond MAX_OPS dropped")
         ops = ops[:MAX_OPS]
     return ops, notes
+
+
+def _salvage_ops(body: str) -> list | None:
+    """Complete op objects of a reply whose JSON is cut off or broken (None when no "ops" array is in sight)."""
+    m = re.search(r'"ops"\s*:\s*\[', body or "")
+    if not m:
+        return None
+    dec, out, i = json.JSONDecoder(), [], m.end()
+    while i < len(body):
+        j = body.find("{", i)
+        if j < 0:
+            break
+        try:
+            o, end = dec.raw_decode(body, j)
+        except ValueError:
+            break                                        # the cut-off op (and anything after it) is dropped
+        out.append(o)
+        i = end
+    return out
 
 
 # ----------------------------------------------------------------------------- applying ops
@@ -233,8 +315,10 @@ def index_chain(run: int, key: str) -> None:
     head = rows[-1]
     for r in rows[:-1]:
         db.state_unindex(2 * r["id"])
-    text = " ".join([key, head["about"] if head["about"] != "self" else ""] + [r["value"] for r in reversed(rows)] +
-                    (["cancelled"] if head["status"] == "cancelled" else []))
+    text = " ".join([key, head["about"] if head["about"] != "self" else "", head.get("kind") or "",
+                     (head.get("person") or "").lstrip("@") if (head.get("type") or "detail") != "rule" else ""] +
+                    [r["value"] for r in reversed(rows)] +
+                    (["done completed" if head.get("closed") == "done" else "cancelled"] if head["status"] == "cancelled" else []))
     db.state_index(run, 2 * head["id"], "fact", text)
 
 
@@ -248,13 +332,18 @@ def apply_op(run: int, op: dict, msg_id: str, msg_ts) -> dict:
     inherit = head if (kind == "update" and head) else None
     extra = {f: (op[f] if f in op else (inherit.get(f) if inherit else None)) for f in _FIELDS}
     extra["type"] = extra["type"] if extra["type"] in TYPES else "detail"
+    if "person" not in op and extra["type"] != "rule" and extra.get("kind") not in (ASKED, OWED):
+        extra["person"] = None                        # "who changed it" is never inherited: this op is the user's own
+    if extra["type"] == "plan" and not re.match(r"^\s*\d{4}-\d{2}-\d{2}", str(op.get("date") or "")):
+        date = (head.get("fact_date") or "") if inherit else ""      # a plan with no stated day has no "on <day>"
     res = {"op": kind, "key": key, "value": value, "about": about, "date": date}
     if extra["type"] != "detail" or extra["person"] or extra["not_before"] or extra["not_after"]:
         res.update({f: extra[f] for f in _FIELDS if extra[f]})
     if kind == "cancel":
         if head and head["status"] == "current":
-            db.fact_set(head["id"], status="cancelled", cancelled_msg_id=msg_id)
-            res["result"] = "cancelled"
+            done = (head.get("type") == "commitment" and value.strip().strip(".!").lower() in _DONE_WORDS)
+            db.fact_set(head["id"], status="cancelled", cancelled_msg_id=msg_id, **({"closed": "done"} if done else {}))
+            res["result"] = "closed (done)" if done else "cancelled"
         elif head and head["status"] == "cancelled":
             res["result"] = "noop (already cancelled)"
         else:                                         # unknown key: still record it so "it is not happening" survives
@@ -303,8 +392,33 @@ def _guard_ops(ops: list[dict], message: dict, blocks: list[str], user_texts: li
     return keep, notes
 
 
-def extract_and_apply(message: dict, run: int, budget: "budgets.Budget | None" = None) -> dict:
-    """ONE model call for a chat message -> ops applied. Never raises; returns a summary dict (also traced).
+def _inbound_ops(ops: list[dict], run: int, sender: str) -> tuple[list[dict], list[str]]:
+    """Code-level limits on ops from an INBOUND item: never a rule or preference (and never a change to one); a NEW key
+    only as a commitment (asked of the user / owed to the user by the sender); an existing key may be updated or
+    cancelled, attributed to the sender. Returns (kept ops, notes)."""
+    keep, notes = [], []
+    for op in ops:
+        op = dict(op)
+        head = db.fact_head(run, op["key"])
+        if op.get("type") in ("rule", "preference") or (head and (head.get("type") or "detail") in ("rule", "preference")):
+            notes.append(f"{op['key']}: dropped (an inbound item never sets or changes a rule or preference)")
+            continue
+        if head is None:
+            if op["op"] == "cancel" or op.get("type") != "commitment":
+                notes.append(f"{op['key']}: dropped (inbound: only an ask, a promise or a change to an existing key)")
+                continue
+            basis = op.get("basis") or ""
+            op.update({"about": "self", "kind": OWED if ("owed" in basis or "promis" in basis) else ASKED})
+        op["person"] = sender or None
+        op.pop("not_before", None)
+        op.pop("not_after", None)
+        keep.append(op)
+    return keep, notes
+
+
+def extract_and_apply(message: dict, run: int, budget: "budgets.Budget | None" = None, inbound: bool = False) -> dict:
+    """ONE model call for a chat message (or, inbound=True, an inbound slack message / email / doc) -> ops applied.
+    Never raises; returns a summary dict (also traced).
     `budget` = the /message budget shared with the forget-scope call (None: a fresh one limited to one call)."""
     out: dict = {"msg_id": message.get("id"), "calls": 0, "applied": []}
     try:
@@ -312,7 +426,9 @@ def extract_and_apply(message: dict, run: int, budget: "budgets.Budget | None" =
             budget = budgets.Budget.for_kind("message")
             budget.max_calls = 1                      # exactly ONE call, no retries inside llm_chat either
         blocks: list[str] = []
-        msgs, info = build_prompt(message, run, cap=budget.call_cap(), blocks_out=blocks)
+        msgs, info = build_prompt(message, run, cap=budget.call_cap(), blocks_out=blocks, inbound=inbound)
+        if inbound:
+            info["inbound"] = True
         out.update(info)
         if msgs is None:
             trace.emit("extract_skipped", msg_id=out["msg_id"], reason=info.get("reason"))
@@ -360,8 +476,16 @@ def extract_and_apply(message: dict, run: int, budget: "budgets.Budget | None" =
             return out
         user_texts = [safety.redact(" ".join(str(t.get("content") or "").split())) for t in (message.get("turns") or [])
                       if isinstance(t, dict) and str(t.get("role") or "user").lower() == "user"]
+        if inbound:
+            user_texts = [safety.redact(inbound_line(message))]
         ops, gnotes = _guard_ops(ops, message, blocks, user_texts)
-        notes = notes + gnotes
+        if inbound:
+            ops, inotes = _inbound_ops(ops, run, inbound_sender(message))
+            gnotes += inotes
+        ops, pnotes = normalise_ops(ops, run, message, user_texts)
+        if pnotes:
+            trace.emit("extract_guard", msg_id=out["msg_id"], notes=pnotes)
+        notes = notes + gnotes + pnotes
         if notes:
             trace.emit("extract_bad_json", msg_id=out["msg_id"], reply=content[:200], notes=notes, partial=True)
         for op in ops:
@@ -418,12 +542,11 @@ def line(chain: list[dict], ref_year: int) -> tuple[str, list[str]]:
     ids = [head["msg_id"]]
     if head["status"] == "cancelled":
         ids.insert(0, head["cancelled_msg_id"] or head["msg_id"])
-        s = f"{label(head)}: CANCELLED ({head['cancelled_msg_id'] or head['msg_id']})"
+        s = f"{label(head)}: {'done' if head.get('closed') == 'done' else 'CANCELLED'} ({head['cancelled_msg_id'] or head['msg_id']})"
         if head["value"]:
             s += f", was: {head['value']} ({head['msg_id']})"
     else:
-        since = _day(head["fact_date"], ref_year)
-        s = f"{label(head)}: {head['value']} ({'since ' + since + ', ' if since else ''}{head['msg_id']})"
+        s = f"{label(head)}: {head['value']} ({when_tag(head, ref_year)}{head['msg_id']})"
     prev = []
     for r in earlier:
         ids.append(r["msg_id"])
@@ -431,6 +554,28 @@ def line(chain: list[dict], ref_year: int) -> tuple[str, list[str]]:
     if prev:
         s += "; previously: " + ", then ".join(prev)
     return s, [i for i in dict.fromkeys(ids) if i]
+
+
+def when_tag(head: dict, ref_year: int) -> str:
+    """'from @x, ' (who said or changed it, inbound items) + 'on Sat 14 Nov, ' (a plan / activity: the day it happens) or
+    'since 14 Nov, ' (anything else: the day it started to apply)."""
+    tp = head.get("type") or "detail"
+    who = head.get("person") if tp != "rule" else None
+    out = f"from {who}, " if who else ""
+    iso = head.get("fact_date") or ""
+    if tp in ("plan", "activity"):
+        try:
+            return out + f"on {fmt_day(dt.date.fromisoformat(iso), ref_year)}, "
+        except (TypeError, ValueError):
+            return out
+    since = _day(iso, ref_year)
+    return out + (f"since {since}, " if since and not who else "")
+
+
+def open_label(head: dict) -> str:
+    """Whose open item it is: 'you owe' (the user's own promise), 'asked by X', 'owed to you by X'."""
+    who = head.get("person") or "someone"
+    return f"asked by {who}" if head.get("kind") == ASKED else f"owed to you by {who}" if head.get("kind") == OWED else "you owe"
 
 
 # ----------------------------------------------------------------------------- rules (always-on section of /answer)
@@ -463,3 +608,186 @@ def rules_section(run: int, ref_year: int, cap_tokens: int = RULES_TOKEN_CAP) ->
         keep.append((head, line_))
         used += t
     return keep[::-1]
+
+
+# ----------------------------------------------------------------------------- phase 4: people, activities, commitments
+def _slug(name: str) -> str:
+    return norm_key(name)
+
+
+def ambiguous_firsts(people: list[dict]) -> list[str]:
+    """First names (lowercase) shared by 2+ different full names of the directory."""
+    by: dict[str, set] = {}
+    for p in people:
+        t = p["name"].split()
+        if len(t) > 1:
+            by.setdefault(t[0].lower(), set()).add(p["name"].lower())
+    return sorted(f for f, v in by.items() if len(v) > 1)
+
+
+def resolve_person(about: str, people: list[dict]) -> tuple[str, str]:
+    """(name, status): full (2+ words, canonical spelling if known), resolved (first name -> the ONE known full name),
+    ambiguous (first name of 2+ people: kept as given), unknown (first name nobody has: kept)."""
+    toks = about.split()
+    if len(toks) > 1:
+        return next((p["name"] for p in people if p["name"].lower() == about.lower()), about), "full"
+    c = [p["name"] for p in people if len(p["name"].split()) > 1 and p["name"].split()[0].lower() == about.lower()]
+    return (c[0], "resolved") if len(c) == 1 else (about, "ambiguous") if len(c) > 1 else (about, "unknown")
+
+
+def people_block(run: int, cap_tokens: int = PEOPLE_TOKEN_CAP) -> str:
+    """'PEOPLE (...): Rahul Sharma (Backend Engineer)*, ...' for the extractor (<= cap_tokens; ambiguous names first)."""
+    try:
+        ps = appstate.people(run)
+    except Exception:
+        return ""
+    if not ps:
+        return ""
+    amb = set(ambiguous_firsts(ps))
+    is_amb = lambda p: len(p["name"].split()) > 1 and p["name"].split()[0].lower() in amb  # noqa: E731
+    head = "PEOPLE (full names; * = first name shared by several people, ambiguous without a qualifier): "
+    used, parts = budgets.approx_tokens(head) + 1, []
+    for p in sorted(ps, key=is_amb, reverse=True):
+        item = p["name"] + (f" ({p['desc'][:30]})" if p["desc"] else "") + ("*" if is_amb(p) else "")
+        t = budgets.approx_tokens(item) + 1
+        if used + t > cap_tokens:
+            break
+        parts.append(item)
+        used += t
+    return safety.redact(head + ", ".join(parts)) if parts else ""
+
+
+def _valid_iso(raw) -> str:
+    m = re.match(r"^\s*(\d{4}-\d{2}-\d{2})\s*$", str(raw or ""))
+    if m:
+        try:
+            return dt.date.fromisoformat(m.group(1)).isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+_DATE_WORD = re.compile(r"\b(?:today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|"
+                        r"fri|sat|sun|next week|this week|weekend|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|"
+                        r"july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}(?:st|nd|rd|th)|"
+                        r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}|by \d|before \d|eod|end of (?:day|week|month))\b", re.I)
+_NOT_NAMES = frozenset("""monday tuesday wednesday thursday friday saturday sunday january february march april may june july august
+september october november december today tomorrow tonight the this that next send call email message ask tell remind""".split())
+
+
+def _dated_or_named(op: dict, msg_ts, people: list[dict]) -> bool:
+    """Does a commitment carry a date (date word in the value, or an explicit date other than the message's own) or a person?"""
+    value = op.get("value") or ""
+    if _DATE_WORD.search(value):
+        return True
+    d = _valid_iso(op.get("date"))
+    t = parse_ts(msg_ts)
+    if d and (t is None or d != t.date().isoformat()):
+        return True
+    low = value.lower()
+    for p in people:
+        full = p["name"].lower()
+        if full in low or (len(full.split()) > 1 and re.search(rf"\b{re.escape(full.split()[0])}\b", low)):
+            return True
+    words = value.split()[1:]                      # a capitalised word after the first one = a name
+    return any(re.fullmatch(r"[A-Z][a-z]{2,}", w.strip(".,;:!?()\"'")) and w.strip(".,;:!?()\"'").lower() not in _NOT_NAMES
+               for w in words)
+
+
+def _is_long_message(message: dict, run: int, user_texts: list[str]) -> bool:
+    """User text of this message > LONG_FACTOR x the running median user-text length of the run's stored chat messages
+    (and > LONG_MIN_CHARS). The median comes from the stored raw USER lines of the OTHER messages."""
+    mine = sum(len(t) for t in user_texts)
+    if mine <= LONG_MIN_CHARS:
+        return False
+    by: dict[str, int] = {}
+    for r in db.load_raw_lines(run):               # (seq, msg_id, turn_idx, ts, type, source, op, role_label, text, untrusted)
+        if r[4] == "chat" and r[7] == "USER" and not r[9] and r[1] != str(message.get("id") or ""):
+            by[r[1]] = by.get(r[1], 0) + len(r[8] or "")
+    lens = sorted(by.values())
+    median = (lens[len(lens) // 2] if len(lens) % 2 else (lens[len(lens) // 2 - 1] + lens[len(lens) // 2]) / 2) if lens else 0
+    return mine > max(LONG_MIN_CHARS, LONG_FACTOR * median)
+
+
+def normalise_ops(ops: list[dict], run: int, message: dict, user_texts: list[str]) -> tuple[list[dict], list[str]]:
+    """Code-level normalisation of the model's ops (phase 4). Returns (ops, notes), never raises.
+    1. activity: needs a valid ISO date AND a kind, else it becomes a detail; key = <kind>_<YYYY_MM_DD> (one fact per occurrence).
+    2. people: a fact about someone else keeps `about` (a first name that matches exactly ONE known person becomes the full
+       name; 2+ matches stay as given: 'ambiguous_person'), and its key contains the slug of that name.
+    3. very long message: at most LONG_MAX_COMMITMENTS new commitments survive, only dated or named ones."""
+    notes: list[str] = []
+    try:
+        people = appstate.people(run)
+    except Exception:
+        people = []
+    out: list[dict] = []
+    for op in ops:
+        op = dict(op)
+        try:
+            key0 = op["key"]
+            # -- 1. activity
+            if op.get("type") == "activity":
+                kind, day = op.get("kind"), _valid_iso(op.get("date"))
+                if op["op"] == "cancel":
+                    if kind and day:
+                        op["key"] = norm_key(f"{kind}_{day}")
+                elif not (kind and day):
+                    op["type"] = "detail"
+                    op.pop("kind", None)
+                    notes.append(f"{key0}: activity demoted to detail (needs a valid ISO date and a kind)")
+                else:
+                    op["key"], op["date"] = norm_key(f"{kind}_{day}"), day
+                    if op["key"] != key0:
+                        notes.append(f"{key0}: activity key normalised to {op['key']}")
+            head = db.fact_head(run, op["key"])
+            # -- 2. people
+            about = op["about"]
+            if about != "self":
+                full, st = resolve_person(about, people)
+                if st == "resolved":
+                    first = _slug(about)
+                    op["about"] = full
+                    if not head and (op["key"] == first or op["key"].startswith(first + "_")):
+                        op["key"] = norm_key(_slug(full) + op["key"][len(first):])
+                elif st == "ambiguous":
+                    notes.append(f"{op['key']}: ambiguous_person {about!r} kept as given")
+                slug = _slug(op["about"])
+                if slug and not head and slug not in op["key"]:
+                    op["key"] = norm_key(f"{slug}_{op['key']}")
+            else:
+                if head and head.get("about") not in (None, "self") and op["op"] in ("update", "cancel"):
+                    op["about"] = head["about"]                     # `about` is always kept
+                elif not head:
+                    for p in people:                                # key starts with a known FULL name: it is about them
+                        sl = _slug(p["name"])
+                        if len(p["name"].split()) > 1 and sl and (op["key"] == sl or op["key"].startswith(sl + "_")):
+                            op["about"] = p["name"]
+                            break
+            if op.get("person"):
+                full, st = resolve_person(op["person"], people)
+                if st == "resolved":
+                    op["person"] = full
+            out.append(op)
+        except Exception as e:                                       # a bad op is kept as it was
+            notes.append(f"{op.get('key')}: normalise error {type(e).__name__}")
+            out.append(op)
+    # -- 3. long message: commitments
+    try:
+        news = [o for o in out if o.get("type") == "commitment" and o["op"] != "cancel"]
+        if len(news) > 0 and _is_long_message(message, run, user_texts):
+            good = [o for o in news if _dated_or_named(o, message.get("ts"), people)][:LONG_MAX_COMMITMENTS]
+            drop = [o for o in news if not any(o is g for g in good)]
+            for o in drop:
+                notes.append(f"{o['key']}: commitment dropped (very long message keeps <= {LONG_MAX_COMMITMENTS}, "
+                             f"only with a date or a name)")
+            out = [o for o in out if not any(o is d for d in drop)]
+    except Exception as e:
+        notes.append(f"long-message guard error {type(e).__name__}")
+    return out, notes
+
+
+def open_commitments(run: int) -> list[dict]:
+    """Heads of OPEN commitments: type commitment, status current (done/dropped ones are cancelled), by fact date."""
+    heads = [ch[-1] for ch in chains(run) if ch[-1]["status"] == "current" and (ch[-1].get("type") or "detail") == "commitment"
+             and not safety.hits(ch[-1]["key"] + " " + ch[-1]["value"])]
+    return sorted(heads, key=lambda r: (r.get("fact_date") or "", r["seq"]))
